@@ -39,6 +39,7 @@
 //! that validate before SQL.
 
 mod aggregate;
+mod callsite;
 mod classification;
 mod config;
 mod dispatcher;
@@ -61,6 +62,7 @@ mod topic;
 mod types;
 mod validate;
 
+pub use callsite::{callsite_value, module_path_from_file};
 pub use classification::{
     mask_aggregate_labels, mask_field_value, mask_pii_fields, stand_in_labels, FieldClassification,
     StandInLabels, PII_MASK,
