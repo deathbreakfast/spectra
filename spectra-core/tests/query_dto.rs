@@ -46,6 +46,7 @@ fn metrics_query_maps_to_range() {
     assert_eq!(r.metric_name, "request_count");
 }
 
+#[allow(clippy::expect_used)]
 fn point(secs: i64, value: f64) -> spectra_core::MetricPoint {
     spectra_core::MetricPoint {
         ts: chrono::DateTime::from_timestamp(secs, 0).expect("valid timestamp"),
