@@ -48,7 +48,7 @@ fn metrics_query_maps_to_range() {
 
 fn point(secs: i64, value: f64) -> spectra_core::MetricPoint {
     spectra_core::MetricPoint {
-        ts: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+        ts: chrono::DateTime::from_timestamp(secs, 0).expect("valid timestamp"),
         value,
         labels: serde_json::json!({}),
     }
