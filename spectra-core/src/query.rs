@@ -18,6 +18,40 @@ pub struct MetricsQuery {
     /// Label equality matchers applied to the series.
     #[serde(default)]
     pub label_matchers: Vec<LabelMatcher>,
+    /// How points inside each `step_secs` bucket are reduced. `None` returns points unchanged.
+    #[serde(default)]
+    pub aggregation: Option<MetricAggregation>,
+}
+
+/// How a metric panel reduces the points in one step bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricAggregation {
+    /// Mean of the bucket's values.
+    Avg,
+    /// Largest value.
+    Max,
+    /// Smallest value.
+    Min,
+    /// Sum of the values.
+    Sum,
+    /// Latest value in the bucket.
+    Last,
+}
+
+impl MetricAggregation {
+    /// Parses the key a panel stores (`avg`, `max`, `min`, `sum`, `last`).
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "avg" => Some(Self::Avg),
+            "max" => Some(Self::Max),
+            "min" => Some(Self::Min),
+            "sum" => Some(Self::Sum),
+            "last" => Some(Self::Last),
+            _ => None,
+        }
+    }
 }
 
 /// Label key-value equality matcher for metric queries.
