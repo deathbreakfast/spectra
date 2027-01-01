@@ -4,8 +4,9 @@ use syn::LitStr;
 
 // quote! used throughout this module
 
-use crate::dsl_parser::{EventSchemaSpec, FieldSpec, MetricSchemaSpec};
+use crate::parse::{EventSchemaSpec, FieldSpec, MetricSchemaSpec};
 
+use super::relations::{key_kind_tokens, relation_tokens, subject_tokens};
 use super::util::{level_tokens, metadata_fn_ident};
 
 /// Inventory registration tokens for an event schema.
@@ -22,7 +23,13 @@ pub fn event_inventory(spec: &EventSchemaSpec) -> TokenStream {
     );
 
     let field_meta = field_metadata(&spec.fields);
-    let retention_tokens = optional_u32(spec.retention_days);
+    let retention_days = spec.retention();
+    let subject = subject_tokens(spec.subject.as_ref());
+    let keep_days = optional_u32(spec.warehouse_keep_days.map(|k| k.value));
+    let relations = spec
+        .relations
+        .iter()
+        .map(|r| relation_tokens(&spec.table, r));
 
     quote! {
         fn #fn_name() -> ::spectra::SchemaMetadata {
@@ -36,7 +43,10 @@ pub fn event_inventory(spec: &EventSchemaSpec) -> TokenStream {
                 default_level: #level,
                 default_sample_rate: #sample_rate,
                 gauge_coalesce_ms: None,
-                retention_days: #retention_tokens,
+                retention_days: Some(#retention_days),
+                subject: #subject,
+                warehouse_keep_days: #keep_days,
+                relations: vec![ #(#relations),* ],
             }
         }
 
@@ -63,6 +73,7 @@ pub fn metric_inventory(spec: &MetricSchemaSpec) -> TokenStream {
         None => quote! { None },
     };
     let label_meta = field_metadata(&spec.labels);
+    let retention_days = spec.retention();
 
     quote! {
         fn #fn_name() -> ::spectra::SchemaMetadata {
@@ -76,7 +87,10 @@ pub fn metric_inventory(spec: &MetricSchemaSpec) -> TokenStream {
                 default_level: #level,
                 default_sample_rate: #sample_rate,
                 gauge_coalesce_ms: #coalesce_tokens,
-                retention_days: None,
+                retention_days: Some(#retention_days),
+                subject: None,
+                warehouse_keep_days: None,
+                relations: Vec::new(),
             }
         }
 
@@ -96,6 +110,20 @@ fn field_metadata(fields: &[FieldSpec]) -> Vec<TokenStream> {
             let pii = f.pii;
             let safe = f.safe_for_console;
             let retention = optional_u32(f.retention_days);
+            let purpose = match &f.purpose {
+                Some(p) => {
+                    let lit = LitStr::new(p, Span::call_site());
+                    quote! { Some(#lit.to_string()) }
+                }
+                None => quote! { None },
+            };
+            let key = match f.key {
+                Some(k) => {
+                    let k = key_kind_tokens(k);
+                    quote! { Some(#k) }
+                }
+                None => quote! { None },
+            };
             quote! {
                 ::spectra::SchemaFieldMetadata {
                     name: #name.to_string(),
@@ -104,7 +132,8 @@ fn field_metadata(fields: &[FieldSpec]) -> Vec<TokenStream> {
                         pii: #pii,
                         safe_for_console: #safe,
                         retention_days: #retention,
-                        purpose: None,
+                        purpose: #purpose,
+                        key: #key,
                     },
                 }
             }

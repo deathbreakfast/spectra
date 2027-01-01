@@ -25,6 +25,7 @@ spectra_schema! {
         store: "default",
         table: "request_debug_log",
         version: "0.1.0",
+        retention_days: 30,
         description: "Structured debug events for request tracing",
         fields: [
             message: {
@@ -40,6 +41,7 @@ spectra_metric! {
         store: "default",
         name: "cache_hits",
         version: "0.1.0",
+        retention_days: 30,
         description: "Counter for cache hit events",
     }
 }
@@ -181,7 +183,8 @@ TensorBase has no delete statement, so its stores are never pruned. If your host
 scheduler, build a `RetentionPruner` and call `prune_once` from a job instead of using the
 builder.
 
-A schema can declare its own retention, which applies once the builder's `retention` is set:
+Every schema declares its own retention (`retention_days`, 2 to 90 on tables and 1 to 90 on
+metrics, 30 when left out), which applies once the builder's `retention` is set:
 
 ```rust
 spectra_schema! {
@@ -193,7 +196,12 @@ spectra_schema! {
         fields: [
             email: {
                 r#type: String,
-                classification: { pii: true, safe_for_console: false, retention_days: 30 },
+                classification: {
+                    pii: true,
+                    safe_for_console: false,
+                    retention_days: 30,
+                    purpose: "receipts",
+                },
             },
         ],
     }
@@ -205,6 +213,14 @@ whole rows. The schema's value is a ceiling: a shorter `table_days` entry applie
 one is ignored with a warning, and `default_event_days` doesn't apply to that table. Declared
 retention does nothing until the host turns pruning on with `.retention(...)` (or runs a
 `RetentionPruner` itself).
+
+`RetentionConfig::from_schemas(registry, cap_days)` builds a config from the declared values.
+`cap_days` lets a host keep less everywhere, never more.
+
+A table with `pii: true` fields that keeps rows past 30 days, or joins the warehouse with a
+`warehouse: { keep_days }` block, must name its `subject` (the pseudonymous key that says
+whose row it is), and every `pii: true` field needs a `purpose`. See `spectra_schema!` for
+keys, relations and the full list of compile-time rules.
 
 ## Logging surfaces
 

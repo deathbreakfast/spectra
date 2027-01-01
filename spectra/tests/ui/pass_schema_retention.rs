@@ -9,7 +9,12 @@ spectra_schema! {
         fields: [
             email: {
                 r#type: String,
-                classification: { pii: true, safe_for_console: false, retention_days: 30 },
+                classification: {
+                    pii: true,
+                    safe_for_console: false,
+                    retention_days: 30,
+                    purpose: "receipts",
+                },
             },
             region: {
                 r#type: String,
@@ -25,7 +30,7 @@ spectra_metric! {
         name: "ui_labelled_counter",
         version: "0.1.0",
         labels: [
-            user_id: { classification: { pii: true, safe_for_console: false } },
+            tenant: { classification: { pii: false, safe_for_console: false } },
             route: { classification: { pii: false } },
         ],
     }
@@ -49,6 +54,6 @@ fn main() {
         .iter()
         .map(|f| (f.name.as_str(), f.classification.pii))
         .collect();
-    assert_eq!(labels, vec![("user_id", true), ("route", false)]);
-    assert_eq!(metric.retention_days, None);
+    assert_eq!(labels, vec![("tenant", false), ("route", false)]);
+    assert_eq!(metric.retention_days, Some(30));
 }

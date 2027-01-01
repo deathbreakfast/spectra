@@ -1,7 +1,7 @@
 use proc_macro::TokenStream;
 use quote::quote;
 
-use crate::dsl_parser::EventSchemaSpec;
+use crate::parse::EventSchemaSpec;
 
 use super::{helpers, inventory, topics};
 

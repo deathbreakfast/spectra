@@ -1029,6 +1029,7 @@ mod event_result_masking_tests {
                 safe_for_console: true,
                 retention_days: None,
                 purpose: None,
+                key: None,
             },
         };
         SchemaMetadata {

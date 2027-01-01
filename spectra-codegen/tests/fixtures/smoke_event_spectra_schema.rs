@@ -3,6 +3,7 @@ spectra_schema! {
         store: "default",
         table: "smoke_event",
         version: "0.1.0",
+        retention_days: 30,
         description: "Smoke event for codegen tests",
         fields: [
             message: {

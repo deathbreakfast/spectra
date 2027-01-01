@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-use crate::dsl_parser::{EventSchemaSpec, MetricSchemaSpec};
+use crate::parse::{EventSchemaSpec, MetricSchemaSpec};
 
 use super::types::{field_def_tokens, field_param_tokens};
 

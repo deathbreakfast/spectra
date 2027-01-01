@@ -5,7 +5,7 @@ spectra_metric! {
         store: "default",
         name: "bad_retention_metric",
         version: "0.1.0",
-        retention_days: 30,
+        retention_days: 91,
     }
 }
 

@@ -364,6 +364,177 @@ impl WarehouseCatalog {
     }
 }
 
+/// A declared relation whose ends don't line up. Found by [`WarehouseCatalog::relation_errors`].
+///
+/// `spectra_schema!` checks the declaring table's end at compile time. The target end can
+/// live in another crate or be a Valence export, so it is checked here, once every table is
+/// in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelationError {
+    /// The relation points at a table the catalog doesn't hold.
+    #[error("relation {table}.{relation} points at unknown table `{target}`")]
+    UnknownTable {
+        /// Table that declares the relation.
+        table: String,
+        /// Relation name.
+        relation: String,
+        /// The missing table.
+        target: String,
+    },
+    /// One end names a field its table doesn't declare.
+    #[error("relation {table}.{relation}: `{end_table}.{field}` is not a field")]
+    UnknownField {
+        /// Table that declares the relation.
+        table: String,
+        /// Relation name.
+        relation: String,
+        /// Table of the bad end.
+        end_table: String,
+        /// The missing field.
+        field: String,
+    },
+    /// One end is not a key field.
+    #[error("relation {table}.{relation}: `{end_table}.{field}` is not a key field")]
+    NotAKey {
+        /// Table that declares the relation.
+        table: String,
+        /// Relation name.
+        relation: String,
+        /// Table of the bad end.
+        end_table: String,
+        /// The field that isn't a key.
+        field: String,
+    },
+    /// The two ends are keys of different kinds.
+    #[error("relation {table}.{relation} joins a {from:?} key to a {to:?} key")]
+    KindMismatch {
+        /// Table that declares the relation.
+        table: String,
+        /// Relation name.
+        relation: String,
+        /// Key kind on the declaring table.
+        from: KeyKind,
+        /// Key kind on the target table.
+        to: KeyKind,
+    },
+    /// The two ends hold different value types.
+    #[error("relation {table}.{relation} joins a {from:?} field to a {to:?} field")]
+    TypeMismatch {
+        /// Table that declares the relation.
+        table: String,
+        /// Relation name.
+        relation: String,
+        /// Value type on the declaring table.
+        from: ValueType,
+        /// Value type on the target table.
+        to: ValueType,
+    },
+}
+
+impl RelationError {
+    /// Short variant name for tracing and metrics labels.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::UnknownTable { .. } => "unknown_table",
+            Self::UnknownField { .. } => "unknown_field",
+            Self::NotAKey { .. } => "not_a_key",
+            Self::KindMismatch { .. } => "kind_mismatch",
+            Self::TypeMismatch { .. } => "type_mismatch",
+        }
+    }
+}
+
+impl WarehouseCatalog {
+    /// Checks every declared relation: both ends exist, both are keys of the same kind, and
+    /// both hold the same value type. Returns one error per broken relation, sorted by table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spectra_core::warehouse::relation::{
+    ///     CatalogTable, KeyKind, Relation, RelationError, RelationKind, ValueType,
+    ///     WarehouseCatalog,
+    /// };
+    ///
+    /// let catalog = WarehouseCatalog::new(true)
+    ///     .with_table(
+    ///         CatalogTable::events("checkout_event")
+    ///             .key("order_id", ValueType::String, KeyKind::Id)
+    ///             .relation(Relation::new(
+    ///                 "payment",
+    ///                 "checkout_event.order_id",
+    ///                 "payment_event.order_id",
+    ///                 RelationKind::Window,
+    ///             )),
+    ///     )
+    ///     .with_table(
+    ///         CatalogTable::events("payment_event")
+    ///             .key("order_id", ValueType::String, KeyKind::Pseudonymous),
+    ///     );
+    /// let errors = catalog.relation_errors();
+    /// assert!(matches!(errors[0], RelationError::KindMismatch { .. }));
+    /// ```
+    #[must_use]
+    pub fn relation_errors(&self) -> Vec<RelationError> {
+        let mut errors = Vec::new();
+        for table in self.tables() {
+            for relation in &table.relations {
+                if let Err(e) = self.check_relation(table, relation) {
+                    errors.push(e);
+                }
+            }
+        }
+        errors
+    }
+
+    fn check_relation(&self, table: &CatalogTable, r: &Relation) -> Result<(), RelationError> {
+        let key_end = |end: &CatalogTable, field: &str| {
+            let f = end
+                .field_named(field)
+                .ok_or_else(|| RelationError::UnknownField {
+                    table: table.name.clone(),
+                    relation: r.name.clone(),
+                    end_table: end.name.clone(),
+                    field: field.to_string(),
+                })?;
+            let kind = f.key.ok_or_else(|| RelationError::NotAKey {
+                table: table.name.clone(),
+                relation: r.name.clone(),
+                end_table: end.name.clone(),
+                field: field.to_string(),
+            })?;
+            Ok((kind, f.value_type))
+        };
+        let (from_kind, from_type) = key_end(table, &r.field)?;
+        let target = self
+            .table(&r.target_table)
+            .ok_or_else(|| RelationError::UnknownTable {
+                table: table.name.clone(),
+                relation: r.name.clone(),
+                target: r.target_table.clone(),
+            })?;
+        let (to_kind, to_type) = key_end(target, &r.target_field)?;
+        if from_kind != to_kind {
+            return Err(RelationError::KindMismatch {
+                table: table.name.clone(),
+                relation: r.name.clone(),
+                from: from_kind,
+                to: to_kind,
+            });
+        }
+        if from_type != to_type {
+            return Err(RelationError::TypeMismatch {
+                table: table.name.clone(),
+                relation: r.name.clone(),
+                from: from_type,
+                to: to_type,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +577,77 @@ mod tests {
             ),
             ("a", "x", "b", "y")
         );
+    }
+
+    fn two_tables(to_kind: KeyKind, to_type: ValueType) -> WarehouseCatalog {
+        WarehouseCatalog::new(true)
+            .with_table(
+                CatalogTable::events("a")
+                    .key("k", ValueType::String, KeyKind::Id)
+                    .relation(Relation::new("r", "a.k", "b.k", RelationKind::Inner)),
+            )
+            .with_table(CatalogTable::events("b").key("k", to_type, to_kind))
+    }
+
+    #[test]
+    fn relation_errors_empty_when_ends_match_happy() {
+        let catalog = two_tables(KeyKind::Id, ValueType::String);
+        assert_eq!(catalog.relation_errors(), Vec::new());
+    }
+
+    #[test]
+    fn relation_errors_kind_mismatch_sad() {
+        let errors = two_tables(KeyKind::Code, ValueType::String).relation_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind(), "kind_mismatch");
+    }
+
+    #[test]
+    fn relation_errors_type_mismatch_sad() {
+        let errors = two_tables(KeyKind::Id, ValueType::Int).relation_errors();
+        assert_eq!(errors[0].kind(), "type_mismatch");
+    }
+
+    #[test]
+    fn relation_errors_unknown_target_table_sad() {
+        let catalog = WarehouseCatalog::new(true).with_table(
+            CatalogTable::events("a")
+                .key("k", ValueType::String, KeyKind::Id)
+                .relation(Relation::new("r", "a.k", "gone.k", RelationKind::Left)),
+        );
+        assert_eq!(catalog.relation_errors()[0].kind(), "unknown_table");
+    }
+
+    #[test]
+    fn relation_errors_target_not_a_key_or_missing_sad() {
+        let base = |target: CatalogTable| {
+            WarehouseCatalog::new(true)
+                .with_table(
+                    CatalogTable::events("a")
+                        .key("k", ValueType::String, KeyKind::Id)
+                        .relation(Relation::new("r", "a.k", "b.k", RelationKind::Left)),
+                )
+                .with_table(target)
+        };
+        let plain = base(CatalogTable::events("b").field("k", ValueType::String));
+        assert_eq!(plain.relation_errors()[0].kind(), "not_a_key");
+        let missing = base(CatalogTable::events("b"));
+        assert_eq!(missing.relation_errors()[0].kind(), "unknown_field");
+    }
+
+    #[test]
+    fn relation_errors_from_end_not_a_key_sad() {
+        let catalog = WarehouseCatalog::new(true)
+            .with_table(
+                CatalogTable::events("a")
+                    .field("k", ValueType::String)
+                    .relation(Relation::new("r", "a.k", "b.k", RelationKind::Left)),
+            )
+            .with_table(CatalogTable::events("b").key("k", ValueType::String, KeyKind::Id));
+        let errors = catalog.relation_errors();
+        assert!(matches!(
+            &errors[0],
+            RelationError::NotAKey { end_table, .. } if end_table == "a"
+        ));
     }
 }

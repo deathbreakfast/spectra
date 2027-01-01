@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use spectra_core::{PruneOutcome, SharedMetricsBackend, SpectraRouter};
+use spectra_core::{
+    LoggingKind, PruneOutcome, SchemaRegistry, SharedMetricsBackend, SpectraRouter,
+};
 use tokio::task::JoinHandle;
 
 /// What to keep and how hard each prune run may work.
@@ -26,6 +28,9 @@ use tokio::task::JoinHandle;
 ///
 /// Schema retention only runs once the host enables pruning, through
 /// [`crate::SpectraBuilder::retention`] or its own [`RetentionPruner`] job.
+///
+/// [`Self::from_schemas`] builds a config from what the schemas declare; `cap_days` then lets
+/// a host keep less than that everywhere, never more.
 ///
 /// TensorBase stores are never pruned: its `BaseStorage` engine has no `ALTER TABLE … DELETE`
 /// mutation, so its backends keep the storage trait's no-op `prune_before`.
@@ -45,7 +50,73 @@ pub struct RetentionConfig {
     /// Days to keep per event table, overriding `default_event_days`. For a table whose schema
     /// declares retention this can only shorten it.
     pub table_days: HashMap<String, u32>,
+    /// Host ceiling in days for every event table and for metrics. It only lowers: a value
+    /// above what a table keeps changes nothing. `None` applies no ceiling.
+    pub cap_days: Option<u32>,
 }
+
+impl RetentionConfig {
+    /// Builds a config from the schemas in `registry`, with the defaults for the rest.
+    ///
+    /// - Every event table gets a `table_days` entry: its schema's
+    ///   [`effective_retention_days`](spectra_core::SchemaMetadata::effective_retention_days)
+    ///   (30 when the schema was registered by hand without one).
+    /// - `metrics_days` is the longest `retention_days` any metric declares. Metrics are
+    ///   pruned store-wide, so no metric loses points before its declared window; metric
+    ///   labels can't be personal, so a shorter-lived metric kept longer only costs storage.
+    /// - `cap_days` is kept as given and applied at prune time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spectra_core::{LoggingKind, SchemaMetadata, SchemaRegistry};
+    /// use spectra_runtime::RetentionConfig;
+    ///
+    /// let mut registry = SchemaRegistry::new();
+    /// registry.register(Box::leak(Box::new(SchemaMetadata {
+    ///     table_or_metric: "checkout_event".into(),
+    ///     logging_kind: LoggingKind::Event,
+    ///     retention_days: Some(60),
+    ///     ..SchemaMetadata::default()
+    /// })));
+    /// let config = RetentionConfig::from_schemas(&registry, Some(45));
+    /// assert_eq!(config.table_days["checkout_event"], 60);
+    /// assert_eq!(config.cap_days, Some(45));
+    /// ```
+    #[must_use]
+    pub fn from_schemas(registry: &SchemaRegistry, cap_days: Option<u32>) -> Self {
+        let schemas = registry
+            .list_schemas()
+            .into_iter()
+            .filter_map(|name| registry.get_schema(name));
+        let mut config = Self {
+            cap_days,
+            ..Self::default()
+        };
+        for meta in schemas {
+            match meta.logging_kind {
+                LoggingKind::Event => {
+                    let days = meta
+                        .effective_retention_days()
+                        .unwrap_or(SCHEMA_DEFAULT_DAYS);
+                    config.table_days.insert(meta.table_or_metric.clone(), days);
+                }
+                LoggingKind::Metric => {
+                    let days = meta.retention_days.unwrap_or(SCHEMA_DEFAULT_DAYS);
+                    config.metrics_days = Some(config.metrics_days.map_or(days, |d| d.max(days)));
+                }
+            }
+        }
+        config
+    }
+
+    fn capped(&self, days: u32) -> u32 {
+        self.cap_days.map_or(days, |cap| days.min(cap))
+    }
+}
+
+/// Days a schema keeps data when it declares none; matches the schema macros' default.
+const SCHEMA_DEFAULT_DAYS: u32 = 30;
 
 impl Default for RetentionConfig {
     fn default() -> Self {
@@ -56,6 +127,7 @@ impl Default for RetentionConfig {
             metrics_days: None,
             default_event_days: None,
             table_days: HashMap::new(),
+            cap_days: None,
         }
     }
 }
@@ -128,17 +200,18 @@ impl RetentionPruner {
 
     fn event_days(&self, table: &str) -> Option<u32> {
         let configured = self.config.table_days.get(table).copied();
-        match self.schema_days.get(table).copied() {
+        let days = match self.schema_days.get(table).copied() {
             Some(ceiling) => Some(configured.map_or(ceiling, |days| days.min(ceiling))),
             None => configured.or(self.config.default_event_days),
-        }
+        };
+        days.map(|d| self.config.capped(d))
     }
 
     /// Runs one bounded prune pass as of `now`.
     pub async fn prune_once(&self, now: DateTime<Utc>) -> PruneReport {
         let mut report = PruneReport::default();
 
-        if let Some(days) = self.config.metrics_days {
+        if let Some(days) = self.config.metrics_days.map(|d| self.config.capped(d)) {
             let before = now - chrono::Duration::days(i64::from(days));
             let mut seen: Vec<usize> = Vec::new();
             for backend in &self.metrics_backends {
@@ -410,5 +483,88 @@ mod tests {
             .expect("w");
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert_eq!(count(&events, "audit").await, 1);
+    }
+
+    fn leak(meta: spectra_core::SchemaMetadata) -> &'static spectra_core::SchemaMetadata {
+        Box::leak(Box::new(meta))
+    }
+
+    fn registry() -> SchemaRegistry {
+        use spectra_core::SchemaMetadata;
+        let mut registry = SchemaRegistry::new();
+        let event = |name: &str, days| SchemaMetadata {
+            table_or_metric: name.into(),
+            logging_kind: LoggingKind::Event,
+            retention_days: days,
+            ..SchemaMetadata::default()
+        };
+        let metric = |name: &str, days| SchemaMetadata {
+            table_or_metric: name.into(),
+            logging_kind: LoggingKind::Metric,
+            retention_days: days,
+            ..SchemaMetadata::default()
+        };
+        registry.register(leak(event("audit", Some(60))));
+        registry.register(leak(event("debug", None)));
+        registry.register(leak(metric("hits", Some(14))));
+        registry.register(leak(metric("latency", Some(45))));
+        registry
+    }
+
+    #[test]
+    fn retention_from_schemas_fills_tables_and_longest_metric_happy() {
+        let config = RetentionConfig::from_schemas(&registry(), None);
+        assert_eq!(config.table_days["audit"], 60);
+        assert_eq!(config.table_days["debug"], 30);
+        assert_eq!(config.metrics_days, Some(45));
+        assert_eq!(config.cap_days, None);
+        assert_eq!(config.default_event_days, None);
+    }
+
+    #[test]
+    fn retention_from_schemas_empty_registry_keeps_everything_sad() {
+        let config = RetentionConfig::from_schemas(&SchemaRegistry::new(), Some(10));
+        assert!(config.table_days.is_empty());
+        assert_eq!(config.metrics_days, None);
+    }
+
+    #[tokio::test]
+    async fn retention_cap_days_lowers_tables_and_metrics_happy() {
+        let config = RetentionConfig::from_schemas(&registry(), Some(20));
+        let (pruner, events, metrics) = setup(config);
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(25);
+        events
+            .append_row("audit", &json!({}), old, None)
+            .await
+            .expect("w");
+        metrics
+            .record_counter("latency", &json!({}), 1, old)
+            .await
+            .expect("w");
+        let report = pruner.prune_once(now).await;
+        // 60-day table and 45-day metrics, both capped at 20.
+        assert_eq!(report.events_deleted.get("audit"), Some(&1));
+        assert_eq!(report.metrics_deleted, 1);
+    }
+
+    #[tokio::test]
+    async fn retention_cap_days_never_raises_sad() {
+        let config = RetentionConfig::from_schemas(&registry(), Some(80));
+        let (pruner, events, metrics) = setup(config);
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(70);
+        events
+            .append_row("audit", &json!({}), old, None)
+            .await
+            .expect("w");
+        metrics
+            .record_counter("latency", &json!({}), 1, old)
+            .await
+            .expect("w");
+        let report = pruner.prune_once(now).await;
+        // A cap of 80 leaves audit at 60 and metrics at 45, so the 70-day rows go.
+        assert_eq!(report.events_deleted.get("audit"), Some(&1));
+        assert_eq!(report.metrics_deleted, 1);
     }
 }

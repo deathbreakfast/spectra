@@ -7,11 +7,14 @@ use serde_json::Value;
 use crate::query::AggregateData;
 use crate::registry::SchemaMetadata;
 use crate::storage::EventsAggregateFilter;
+use crate::warehouse::relation::KeyKind;
 
 /// Replacement shown when a field is classified as PII (or unsafe for console).
 pub const PII_MASK: &str = "***";
 
 /// Per-field GDPR-oriented metadata for Spectra event schemas.
+///
+/// `Default` is a non-personal, console-safe field with no key, retention or purpose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldClassification {
     /// Whether the field contains personally identifiable information.
@@ -21,9 +24,26 @@ pub struct FieldClassification {
     /// Optional retention period in days for stored values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
-    /// Optional human-readable purpose for collecting this field.
+    /// Optional human-readable purpose for collecting this field. `spectra_schema!` requires
+    /// it on every `pii: true` field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
+    /// Key kind, when the field is a join key (`key: id | pseudonymous | code` in the DSL).
+    /// Joins, funnels and retention only run on key fields, and a key is never personal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyKind>,
+}
+
+impl Default for FieldClassification {
+    fn default() -> Self {
+        Self {
+            pii: false,
+            safe_for_console: true,
+            retention_days: None,
+            purpose: None,
+            key: None,
+        }
+    }
 }
 
 /// Mask a field value for display or console when classification requires it.
@@ -46,6 +66,7 @@ pub struct FieldClassification {
 ///     safe_for_console: false,
 ///     retention_days: None,
 ///     purpose: None,
+///     key: None,
 /// };
 /// assert_eq!(mask_field_value(&pii, &json!("alice@example.com")), PII_MASK);
 ///
@@ -54,6 +75,7 @@ pub struct FieldClassification {
 ///     safe_for_console: true,
 ///     retention_days: None,
 ///     purpose: None,
+///     key: None,
 /// };
 /// assert_eq!(mask_field_value(&safe, &json!("us-west")), "us-west");
 /// ```
@@ -252,6 +274,7 @@ mod tests {
             safe_for_console: false,
             retention_days: Some(30),
             purpose: Some("debug".to_string()),
+            key: None,
         };
         let json = serde_json::to_string(&c).expect("serialize");
         let back: FieldClassification = serde_json::from_str(&json).expect("deserialize");
@@ -265,6 +288,7 @@ mod tests {
             safe_for_console: true,
             retention_days: None,
             purpose: None,
+            key: None,
         };
         assert_eq!(mask_field_value(&c, &json!("secret")), PII_MASK);
     }
@@ -276,6 +300,7 @@ mod tests {
             safe_for_console: false,
             retention_days: None,
             purpose: None,
+            key: None,
         };
         assert_eq!(mask_field_value(&c, &json!(42)), PII_MASK);
     }
@@ -287,6 +312,7 @@ mod tests {
             safe_for_console: true,
             retention_days: None,
             purpose: None,
+            key: None,
         };
         assert_eq!(mask_field_value(&c, &json!("ok")), "ok");
         assert_eq!(mask_field_value(&c, &json!(1)), "1");
@@ -302,6 +328,7 @@ mod tests {
                 safe_for_console: false,
                 retention_days: None,
                 purpose: None,
+                key: None,
             },
         };
         SchemaMetadata {

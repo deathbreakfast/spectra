@@ -49,12 +49,14 @@ async fn main() -> spectra::Result<()> {
         safe_for_console: false,
         retention_days: None,
         purpose: None,
+        key: None,
     };
     let safe = FieldClassification {
         pii: false,
         safe_for_console: true,
         retention_days: None,
         purpose: None,
+        key: None,
     };
     let email = json!("alice@example.com");
     let region = json!("us-west");

@@ -1,7 +1,7 @@
 use proc_macro::TokenStream;
 use quote::quote;
 
-use crate::dsl_parser::MetricSchemaSpec;
+use crate::parse::MetricSchemaSpec;
 
 use super::{helpers, inventory, topics};
 

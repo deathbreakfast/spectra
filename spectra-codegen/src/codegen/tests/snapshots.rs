@@ -7,6 +7,7 @@ spectra_schema! {
         store: "default",
         table: "request_debug_log",
         version: "0.1.0",
+        retention_days: 30,
         description: "Structured debug events",
         fields: [
             message: {
@@ -24,6 +25,7 @@ spectra_metric! {
         store: "default",
         name: "cache_hits",
         version: "0.1.0",
+        retention_days: 30,
         description: "Counter for cache hits",
     }
 }

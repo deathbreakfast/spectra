@@ -320,9 +320,10 @@ impl SpectraBuilder {
     /// Prune old metrics and event rows on a schedule (off unless set).
     ///
     /// [`Self::build`] must then run inside a tokio runtime, which hosts the prune loop for
-    /// the life of the returned [`Spectra`]. Event tables that declare `retention_days` in
-    /// their `spectra_schema!` are pruned on that schedule even without a `table_days` entry, and
-    /// a `table_days` entry can shorten that retention but not extend it.
+    /// the life of the returned [`Spectra`]. Every `spectra_schema!` table keeps its schema's
+    /// `retention_days` (30 when the schema leaves it out) even without a `table_days` entry,
+    /// and a `table_days` entry or `cap_days` can shorten that retention but not extend it.
+    /// [`RetentionConfig::from_schemas`] starts a config from the schemas, metrics included.
     /// See [`RetentionConfig`] for what is kept and
     /// how much one run may delete. Hosts with their own scheduler can build a
     /// [`RetentionPruner`] directly instead.

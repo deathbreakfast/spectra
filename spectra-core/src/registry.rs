@@ -6,6 +6,10 @@ use std::sync::OnceLock;
 use quark::inventory;
 
 use crate::classification::FieldClassification;
+use crate::warehouse::relation::{
+    CatalogField, CatalogTable, KeyKind, Relation, RelationError, Subject, ValueType,
+    WarehouseCatalog,
+};
 
 /// Verbosity / sampling tier for a Spectra schema (more verbose = greater ordinal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -83,9 +87,18 @@ pub struct SchemaMetadata {
     pub default_sample_rate: f64,
     /// Gauges only: minimum interval between emits (last-write-wins coalesce window).
     pub gauge_coalesce_ms: Option<u64>,
-    /// Events only: days to keep rows, from the schema's table-level `retention_days:`.
+    /// Days to keep rows (events) or points (metrics), from the schema's `retention_days:`.
+    /// The macros always fill it, with 30 when the schema leaves it out.
     /// See [`Self::effective_retention_days`] for how field-level values combine with it.
     pub retention_days: Option<u32>,
+    /// Events only: the key field naming the person or account each row is about, from the
+    /// schema's `subject:`. Deletion and funnels use it.
+    pub subject: Option<Subject>,
+    /// Events only: days of sealed warehouse shards to keep, from `warehouse: { keep_days }`.
+    /// `Some` puts the table in the warehouse.
+    pub warehouse_keep_days: Option<u32>,
+    /// Events only: relations this table declares, from `relations:`.
+    pub relations: Vec<Relation>,
 }
 
 impl Default for SchemaMetadata {
@@ -101,6 +114,9 @@ impl Default for SchemaMetadata {
             default_sample_rate: 1.0,
             gauge_coalesce_ms: None,
             retention_days: None,
+            subject: None,
+            warehouse_keep_days: None,
+            relations: Vec::new(),
         }
     }
 }
@@ -130,6 +146,7 @@ impl SchemaMetadata {
     ///         safe_for_console: true,
     ///         retention_days: days,
     ///         purpose: None,
+    ///         key: None,
     ///     },
     /// };
     /// let schema = SchemaMetadata {
@@ -147,6 +164,55 @@ impl SchemaMetadata {
             .filter_map(|f| f.classification.retention_days)
             .chain(self.retention_days)
             .min()
+    }
+}
+
+impl SchemaMetadata {
+    /// Key fields and their kinds, in declaration order.
+    pub fn keys(&self) -> impl Iterator<Item = (&str, KeyKind)> {
+        self.fields
+            .iter()
+            .filter_map(|f| f.classification.key.map(|k| (f.name.as_str(), k)))
+    }
+
+    /// True when any field is classified `pii`.
+    #[must_use]
+    pub fn is_personal(&self) -> bool {
+        self.fields.iter().any(|f| f.classification.pii)
+    }
+
+    /// True for an event table with a `warehouse` block.
+    #[must_use]
+    pub fn in_warehouse(&self) -> bool {
+        self.logging_kind == LoggingKind::Event && self.warehouse_keep_days.is_some()
+    }
+
+    /// This schema as the warehouse plan validator sees it: tier, typed fields with their
+    /// keys, subject and relations. A field whose type has no [`ValueType`] is left out.
+    #[must_use]
+    pub fn catalog_table(&self) -> CatalogTable {
+        let mut table = match self.logging_kind {
+            LoggingKind::Metric => CatalogTable::counter(&self.table_or_metric),
+            LoggingKind::Event if self.in_warehouse() => {
+                CatalogTable::events(&self.table_or_metric).in_warehouse()
+            }
+            LoggingKind::Event => CatalogTable::events(&self.table_or_metric),
+        };
+        table.fields = self
+            .fields
+            .iter()
+            .filter_map(|f| {
+                Some(CatalogField {
+                    name: f.name.clone(),
+                    value_type: ValueType::from_rust_type(&f.rust_type)?,
+                    key: f.classification.key,
+                    pii: f.classification.pii,
+                })
+            })
+            .collect();
+        table.subject.clone_from(&self.subject);
+        table.relations.clone_from(&self.relations);
+        table
     }
 }
 
@@ -201,6 +267,12 @@ impl SchemaRegistry {
             let metadata = (init.0)();
             registry.register(Box::leak(Box::new(metadata)));
         }
+        for error in registry.relation_errors() {
+            // Export targets register later, with the warehouse; only report what can't heal.
+            if !matches!(error, RelationError::UnknownTable { .. }) {
+                tracing::warn!(kind = error.kind(), %error, "spectra registry: broken relation");
+            }
+        }
         registry
     }
 
@@ -239,6 +311,43 @@ impl SchemaRegistry {
     /// Returns whether a schema is registered.
     pub fn has_schema(&self, table_or_metric: &str) -> bool {
         self.inner.get(table_or_metric).is_some()
+    }
+
+    /// Every schema as a [`WarehouseCatalog`] table, for the warehouse plan validator.
+    ///
+    /// Export tables aren't schemas; add them with [`WarehouseCatalog::insert`].
+    #[must_use]
+    pub fn warehouse_catalog(&self, warehouse_enabled: bool) -> WarehouseCatalog {
+        let mut catalog = WarehouseCatalog::new(warehouse_enabled);
+        for name in self.list_schemas() {
+            if let Some(meta) = self.get_schema(name) {
+                catalog.insert(meta.catalog_table());
+            }
+        }
+        catalog
+    }
+
+    /// Every relation declared by a registered schema, sorted by table then name.
+    #[must_use]
+    pub fn relations(&self) -> Vec<&'static Relation> {
+        let mut out: Vec<&'static Relation> = self
+            .list_schemas()
+            .into_iter()
+            .filter_map(|name| self.get_schema(name))
+            .flat_map(|meta| meta.relations.iter())
+            .collect();
+        out.sort_by(|a, b| (&a.from_table, &a.name).cmp(&(&b.from_table, &b.name)));
+        out
+    }
+
+    /// Relations whose ends don't line up across registered schemas (see
+    /// [`WarehouseCatalog::relation_errors`]).
+    ///
+    /// A target that isn't a schema comes back as [`RelationError::UnknownTable`]; that is
+    /// expected for relations to Valence export tables until the host adds them to a catalog.
+    #[must_use]
+    pub fn relation_errors(&self) -> Vec<RelationError> {
+        self.warehouse_catalog(true).relation_errors()
     }
 
     /// Distinct `store` names from all registered schemas, always including `"default"`.
@@ -322,5 +431,126 @@ mod tests {
         let names = collect_distinct_spectra_store_names();
         assert_eq!(names, SchemaRegistry::global().distinct_store_names());
         assert!(names.iter().any(|n| n == "default"));
+    }
+
+    fn key_field(
+        name: &str,
+        rust_type: &str,
+        key: Option<KeyKind>,
+        pii: bool,
+    ) -> SchemaFieldMetadata {
+        SchemaFieldMetadata {
+            name: name.to_string(),
+            rust_type: rust_type.to_string(),
+            classification: FieldClassification {
+                pii,
+                key,
+                ..FieldClassification::default()
+            },
+        }
+    }
+
+    fn event(
+        table: &str,
+        fields: Vec<SchemaFieldMetadata>,
+        relations: Vec<Relation>,
+    ) -> &'static SchemaMetadata {
+        Box::leak(Box::new(SchemaMetadata {
+            table_or_metric: table.to_string(),
+            logging_kind: LoggingKind::Event,
+            fields,
+            relations,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn catalog_table_maps_keys_subject_and_tier_happy() {
+        let meta = SchemaMetadata {
+            table_or_metric: "checkout_event".to_string(),
+            logging_kind: LoggingKind::Event,
+            fields: vec![
+                key_field("account_id", "String", Some(KeyKind::Pseudonymous), false),
+                key_field("amount", "i64", None, false),
+                key_field("name", "String", None, true),
+                key_field("blob", "Vec<u8>", None, false),
+            ],
+            subject: Some(Subject {
+                field: "account_id".to_string(),
+                kind: "account".to_string(),
+            }),
+            warehouse_keep_days: Some(400),
+            ..Default::default()
+        };
+        assert!(meta.in_warehouse() && meta.is_personal());
+        assert_eq!(
+            meta.keys().collect::<Vec<_>>(),
+            vec![("account_id", KeyKind::Pseudonymous)]
+        );
+        let table = meta.catalog_table();
+        assert_eq!(table.tier, crate::warehouse::relation::TableTier::Warehouse);
+        assert_eq!(table.fields.len(), 3);
+        assert_eq!(
+            table.field_named("account_id").and_then(|f| f.key),
+            Some(KeyKind::Pseudonymous)
+        );
+        assert!(table.field_named("name").is_some_and(|f| f.pii));
+        assert_eq!(
+            table.subject.as_ref().map(|s| s.kind.as_str()),
+            Some("account")
+        );
+    }
+
+    #[test]
+    fn catalog_table_events_only_and_counter_sad() {
+        let ev = SchemaMetadata {
+            logging_kind: LoggingKind::Event,
+            ..Default::default()
+        };
+        assert_eq!(
+            ev.catalog_table().tier,
+            crate::warehouse::relation::TableTier::EventsOnly
+        );
+        let metric = SchemaMetadata {
+            warehouse_keep_days: Some(400),
+            ..Default::default()
+        };
+        assert!(!metric.in_warehouse());
+        assert_eq!(
+            metric.catalog_table().tier,
+            crate::warehouse::relation::TableTier::Counter
+        );
+    }
+
+    #[test]
+    fn registry_relations_and_errors_happy_and_sad() {
+        use crate::warehouse::relation::RelationKind;
+        let mut reg = SchemaRegistry::new();
+        reg.register(event(
+            "a",
+            vec![key_field("k", "String", Some(KeyKind::Id), false)],
+            vec![
+                Relation::new("to_b", "a.k", "b.k", RelationKind::Inner),
+                Relation::new("to_c", "a.k", "c.k", RelationKind::Left),
+            ],
+        ));
+        reg.register(event(
+            "b",
+            vec![key_field("k", "String", Some(KeyKind::Id), false)],
+            vec![],
+        ));
+        reg.register(event(
+            "c",
+            vec![key_field("k", "i64", Some(KeyKind::Id), false)],
+            vec![],
+        ));
+        let names: Vec<&str> = reg.relations().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["to_b", "to_c"]);
+        let errors = reg.relation_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind(), "type_mismatch");
+        let catalog = reg.warehouse_catalog(false);
+        assert!(!catalog.warehouse_enabled);
+        assert!(catalog.relation("a", "to_b").is_some());
     }
 }

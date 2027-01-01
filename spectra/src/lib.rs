@@ -374,6 +374,7 @@
 //!         store: "default",       // logical store for routing
 //!         name: "cache_hits",     // registry key + query_metrics.metric_name
 //!         version: "0.1.0",
+//!         retention_days: 30,
 //!         description: "Counter for cache hit events",
 //!         level: Debug,
 //!         default_sample_rate: 0.1,
@@ -390,6 +391,7 @@
 //!         store: "default",
 //!         table: "request_log",   // registry key + query_events.table
 //!         version: "0.1.0",
+//!         retention_days: 30,
 //!         description: "Structured request debug events",
 //!         level: Debug,
 //!         default_sample_rate: 0.25,

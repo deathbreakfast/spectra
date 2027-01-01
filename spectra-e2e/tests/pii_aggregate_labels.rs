@@ -19,11 +19,12 @@ spectra::spectra_schema! {
         store: "default",
         table: "pii_order_event",
         version: "0.1.0",
+        retention_days: 30,
         description: "Orders keyed by a PII customer id",
         fields: [
             customer_id: {
                 r#type: String,
-                classification: { pii: true, safe_for_console: false },
+                classification: { pii: true, safe_for_console: false, purpose: "order support" },
             },
             region: {
                 r#type: String,

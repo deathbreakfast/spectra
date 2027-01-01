@@ -1,7 +1,7 @@
 use quote::quote;
 use syn::Ident;
 
-use crate::dsl_parser::SpectraLevelSpec;
+use crate::parse::SpectraLevelSpec;
 
 pub fn to_snake(name: &str) -> String {
     let mut out = String::new();

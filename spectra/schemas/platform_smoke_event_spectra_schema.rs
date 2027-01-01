@@ -5,6 +5,7 @@ spectra_schema! {
         store: "default",
         table: "platform_smoke_event",
         version: "0.1.0",
+        retention_days: 30,
         description: "Platform smoke event for Spectra extraction Phase 4",
         fields: [
             message: {

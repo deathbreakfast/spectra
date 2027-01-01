@@ -17,6 +17,7 @@ mod alpha_event {
             store: "routing_alpha",
             table: "routing_alpha_event",
             version: "0.1.0",
+            retention_days: 30,
             description: "Event declared on the routing_alpha store",
             fields: [
                 message: {
@@ -34,6 +35,7 @@ mod alpha_counter {
             store: "routing_alpha",
             name: "routing_alpha_counter",
             version: "0.1.0",
+            retention_days: 30,
             description: "Counter declared on the routing_alpha store",
         }
     }
@@ -45,6 +47,7 @@ mod beta_event {
             store: "routing_beta",
             table: "routing_beta_event",
             version: "0.1.0",
+            retention_days: 30,
             description: "Event declared on the routing_beta store",
             fields: [
                 message: {
@@ -62,6 +65,7 @@ mod default_event {
             store: "default",
             table: "routing_default_event",
             version: "0.1.0",
+            retention_days: 30,
             description: "Event declared on the default store",
             fields: [
                 message: {
@@ -79,6 +83,7 @@ mod unregistered_event {
             store: "routing_unregistered",
             table: "routing_unregistered_event",
             version: "0.1.0",
+            retention_days: 30,
             description: "Event declared on a store the host never registers",
             fields: [
                 message: {

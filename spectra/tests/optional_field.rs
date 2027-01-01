@@ -8,6 +8,7 @@ spectra_schema! {
         store: "default",
         table: "optional_sample",
         version: "0.1.0",
+        retention_days: 30,
         fields: [
             table_bytes: {
                 r#type: Option<i64>,
