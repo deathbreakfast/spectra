@@ -80,13 +80,15 @@ pub use query::{
     EventAggregateRequest, EventAggregateResult, EventAggregationSpec, EventExploreView,
     EventGridRow, EventMeasure, EventQuery, EventQueryResult, GridColumnDto, GridFilterItem,
     GridFilterModel, GridFilterOperator, GridLogicOperator, GridPaginationModel, GridSortDirection,
-    GridSortItem, LabelMatcher, MetricPointDto, MetricsQuery, MetricsQueryResult, PartitionKind,
-    SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto, StatCardDto, TimeSeriesDto,
+    GridSortItem, LabelMatcher, MetricAggregation, MetricPointDto, MetricsQuery,
+    MetricsQueryResult, PartitionKind, SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto,
+    StatCardDto, TimeSeriesDto,
 };
 pub use query_map::{
-    aggregate_event_rows, aggregate_request_to_filter, aggregate_rows_to_result,
-    event_query_to_filter, list_schemas, metrics_query_to_range, pivot_from_cells,
-    points_to_metrics_result, rows_to_event_result, schema_detail, PivotCell, PIVOT_BLANK_LABEL,
+    aggregate_event_rows, aggregate_metric_points, aggregate_request_to_filter,
+    aggregate_rows_to_result, event_query_to_filter, list_schemas, metrics_query_to_range,
+    pivot_from_cells, points_to_metrics_result, points_to_metrics_result_for, rows_to_event_result,
+    schema_detail, PivotCell, PIVOT_BLANK_LABEL,
 };
 pub use registry::{
     collect_distinct_spectra_store_names, LoggingKind, SchemaFieldMetadata, SchemaMetadata,

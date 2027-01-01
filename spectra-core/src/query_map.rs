@@ -1,13 +1,13 @@
 //! Map UI query DTOs to adapter filters and results.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::query::{
     EventAggregateRequest, EventAggregateResult, EventExploreView, EventGridRow, EventMeasure,
-    EventQuery, EventQueryResult, GridColumnDto, GridSortDirection, MetricsQuery,
-    MetricsQueryResult, PivotRowDto, SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto,
-    StatCardDto, TimeSeriesDto,
+    EventQuery, EventQueryResult, GridColumnDto, GridSortDirection, MetricAggregation,
+    MetricsQuery, MetricsQueryResult, PivotRowDto, SchemaDetailDto, SchemaFieldDto, SchemaListItem,
+    SliceDto, StatCardDto, TimeSeriesDto,
 };
 use crate::registry::{LoggingKind, SchemaMetadata, SchemaRegistry};
 use crate::storage::{EventRow, EventsAggregateFilter, EventsQueryFilter, MetricPoint};
@@ -189,6 +189,64 @@ pub fn points_to_metrics_result(points: Vec<MetricPoint>) -> MetricsQueryResult 
     }];
     let headline = metrics_headline(&points);
     MetricsQueryResult { series, headline }
+}
+
+/// Like [`points_to_metrics_result`], after reducing each `step_secs` bucket with the query's
+/// aggregation. Without a step or an aggregation the points pass through.
+pub fn points_to_metrics_result_for(
+    points: Vec<MetricPoint>,
+    query: &MetricsQuery,
+) -> MetricsQueryResult {
+    points_to_metrics_result(aggregate_metric_points(
+        points,
+        query.step_secs,
+        query.aggregation,
+    ))
+}
+
+/// Reduces points into `step_secs` buckets (aligned to the epoch), one point per non-empty
+/// bucket stamped at the bucket start. Points are taken in timestamp order, so `Last` is the
+/// latest. A `None` step or aggregation, or a zero step, returns the points unchanged.
+#[must_use]
+pub fn aggregate_metric_points(
+    mut points: Vec<MetricPoint>,
+    step_secs: Option<u64>,
+    aggregation: Option<MetricAggregation>,
+) -> Vec<MetricPoint> {
+    let (Some(step), Some(agg)) = (step_secs.filter(|s| *s > 0), aggregation) else {
+        return points;
+    };
+    let Ok(step) = i64::try_from(step) else {
+        return points;
+    };
+    points.sort_by_key(|p| p.ts);
+    let mut buckets: Vec<(i64, Vec<MetricPoint>)> = Vec::new();
+    for p in points {
+        let b = p.ts.timestamp().div_euclid(step) * step;
+        match buckets.last_mut() {
+            Some((start, group)) if *start == b => group.push(p),
+            _ => buckets.push((b, vec![p])),
+        }
+    }
+    buckets
+        .into_iter()
+        .filter_map(|(start, group)| {
+            let values = group.iter().map(|p| p.value);
+            let value = match agg {
+                MetricAggregation::Avg => values.sum::<f64>() / group.len() as f64,
+                MetricAggregation::Sum => values.sum(),
+                MetricAggregation::Max => values.fold(f64::NEG_INFINITY, f64::max),
+                MetricAggregation::Min => values.fold(f64::INFINITY, f64::min),
+                MetricAggregation::Last => group.last()?.value,
+            };
+            let first = group.into_iter().next()?;
+            Some(MetricPoint {
+                ts: DateTime::from_timestamp(start, 0).unwrap_or(first.ts),
+                value,
+                labels: first.labels,
+            })
+        })
+        .collect()
 }
 
 fn metrics_headline(points: &[MetricPoint]) -> Vec<StatCardDto> {
