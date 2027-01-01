@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::persist_config::{PersistConfig, PersistOverflow};
+use crate::persist_stats::{record_event_rows, record_metric_rows, record_one};
 
 enum PersistJob {
     Counter {
@@ -321,6 +322,7 @@ async fn run_job(router: &SpectraRouter, job: PersistJob) -> spectra_core::Resul
             let result = backend.record_counter(&name, &labels, delta, ts).await;
             if result.is_ok() {
                 record_storage_write_metrics(started.elapsed());
+                record_one(router, &name, ts).await;
             }
             result
         }
@@ -335,6 +337,7 @@ async fn run_job(router: &SpectraRouter, job: PersistJob) -> spectra_core::Resul
             let result = backend.record_gauge(&name, &labels, value, ts).await;
             if result.is_ok() {
                 record_storage_write_metrics(started.elapsed());
+                record_one(router, &name, ts).await;
             }
             result
         }
@@ -344,6 +347,7 @@ async fn run_job(router: &SpectraRouter, job: PersistJob) -> spectra_core::Resul
             let result = backend.append_row(&table, &fields, ts, None).await;
             if result.is_ok() {
                 record_storage_write_events(started.elapsed());
+                record_one(router, &table, ts).await;
             }
             result
         }
@@ -431,6 +435,7 @@ async fn flush_batch(router: &SpectraRouter, batch: Vec<PersistJob>) -> spectra_
             let row_count = rows.len() as u64;
             backend.record_metrics_batch(&rows).await?;
             record_storage_batch_write_metrics(started.elapsed(), row_count);
+            record_metric_rows(router, &rows).await;
         }
     }
     for (_, (backend, rows)) in event_buckets {
@@ -439,6 +444,7 @@ async fn flush_batch(router: &SpectraRouter, batch: Vec<PersistJob>) -> spectra_
             let row_count = rows.len() as u64;
             backend.append_rows_batch(&rows).await?;
             record_storage_batch_write_events(started.elapsed(), row_count);
+            record_event_rows(router, &rows).await;
         }
     }
     Ok(())

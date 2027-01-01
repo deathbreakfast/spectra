@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use spectra_backend_remote_common::RemoteEventsBackend;
 use spectra_core::{
-    EventAggregateResult, EventRow, EventStorageBackend, EventWriteRow, EventsAggregateFilter,
+    AggregateData, EventRow, EventStorageBackend, EventWriteRow, EventsAggregateFilter,
     EventsQueryFilter, PruneOutcome, Result, StorageEngineType, StorageStats,
 };
 
@@ -156,7 +156,7 @@ impl EventStorageBackend for ClickHouseEventsBackend {
         self.0.event_stats(table).await
     }
 
-    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<EventAggregateResult> {
+    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<AggregateData> {
         self.0.query_aggregate(filter).await
     }
 }

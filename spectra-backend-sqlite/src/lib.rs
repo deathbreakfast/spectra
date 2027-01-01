@@ -18,9 +18,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use spectra_core::{
-    aggregate_event_rows, row_matches_filter, Error, EventAggregateResult, EventRow,
-    EventStorageBackend, EventsAggregateFilter, EventsQueryFilter, GridFilterModel, LabelMatcher,
-    MetricPoint, MetricsQueryRange, MetricsStorageBackend, PruneOutcome, Result, StorageEngineType,
+    aggregate_event_rows, row_matches_filter, AggregateData, Error, EventRow, EventStorageBackend,
+    EventsAggregateFilter, EventsQueryFilter, GridFilterModel, LabelMatcher, MetricPoint,
+    MetricsQueryRange, MetricsStorageBackend, PruneOutcome, Result, StorageEngineType,
     StorageStats,
 };
 
@@ -598,7 +598,7 @@ impl EventStorageBackend for SqliteEventsBackend {
         Ok(spectra_core::finalize_event_rows(out, &filter))
     }
 
-    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<EventAggregateResult> {
+    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<AggregateData> {
         let rows = self
             .scoped_rows(
                 filter.table.clone(),
@@ -680,7 +680,7 @@ mod tests {
             view: spectra_core::EventExploreView::TimeSeries,
         };
         match backend.query_aggregate(filter).await.expect("aggregate") {
-            EventAggregateResult::TimeSeries { series, .. } => {
+            AggregateData::TimeSeries { series, .. } => {
                 let total: f64 = series
                     .iter()
                     .flat_map(|s| s.points.iter())

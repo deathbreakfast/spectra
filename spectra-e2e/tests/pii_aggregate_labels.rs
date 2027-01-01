@@ -8,9 +8,8 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use serde_json::json;
 use spectra::spectra_core::{
-    EventAggregateResult, EventExploreView, EventMeasure, EventStorageBackend,
-    EventsAggregateFilter, GridFilterModel, SharedEventBackend, SharedMetricsBackend,
-    SpectraRouter,
+    AggregateData, EventExploreView, EventMeasure, EventStorageBackend, EventsAggregateFilter,
+    GridFilterModel, SharedEventBackend, SharedMetricsBackend, SpectraRouter,
 };
 use spectra::stand_in_labels;
 use spectra::{MemEventsBackend, MemMetricsBackend, SqliteEventsBackend};
@@ -91,8 +90,8 @@ async fn check(events: SharedEventBackend) {
 
     let mut pie = filter(EventExploreView::PieChart);
     pie.group_by_field = Some("customer_id".into());
-    let EventAggregateResult::Slices { slices, .. } =
-        router.query_event_aggregate(pie).await.expect("pie")
+    let AggregateData::Slices { slices, .. } =
+        router.query_event_aggregate(pie).await.expect("pie").data
     else {
         panic!("expected slices");
     };
@@ -105,10 +104,11 @@ async fn check(events: SharedEventBackend) {
     // i + 1 rows, so each slice's count identifies its raw value.
     let mut salted = filter(EventExploreView::PieChart);
     salted.group_by_field = Some("customer_id".into());
-    let EventAggregateResult::Slices { slices, .. } = router
+    let AggregateData::Slices { slices, .. } = router
         .query_event_aggregate_with_salt(salted, 42)
         .await
         .expect("salted pie")
+        .data
     else {
         panic!("expected slices");
     };
@@ -120,8 +120,11 @@ async fn check(events: SharedEventBackend) {
 
     let mut table = filter(EventExploreView::Table);
     table.row_fields = vec!["region".into(), "customer_id".into()];
-    let EventAggregateResult::Pivot { rows, .. } =
-        router.query_event_aggregate(table).await.expect("table")
+    let AggregateData::Pivot { rows, .. } = router
+        .query_event_aggregate(table)
+        .await
+        .expect("table")
+        .data
     else {
         panic!("expected pivot");
     };
@@ -131,8 +134,11 @@ async fn check(events: SharedEventBackend) {
     let mut pivot = filter(EventExploreView::Table);
     pivot.row_fields = vec!["region".into()];
     pivot.pivot_field = Some("customer_id".into());
-    let EventAggregateResult::Pivot { column_keys, .. } =
-        router.query_event_aggregate(pivot).await.expect("pivot")
+    let AggregateData::Pivot { column_keys, .. } = router
+        .query_event_aggregate(pivot)
+        .await
+        .expect("pivot")
+        .data
     else {
         panic!("expected pivot");
     };

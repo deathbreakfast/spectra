@@ -6,9 +6,9 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use spectra::spectra_core::LabelMatcher;
 use spectra::spectra_core::{
-    EventAggregateResult, EventExploreView, EventMeasure, EventStorageBackend,
-    EventsAggregateFilter, EventsQueryFilter, GridFilterItem, GridFilterModel, GridFilterOperator,
-    MetricsQueryRange, MetricsStorageBackend, Result, StorageEngineType, StorageStats,
+    AggregateData, EventExploreView, EventMeasure, EventStorageBackend, EventsAggregateFilter,
+    EventsQueryFilter, GridFilterItem, GridFilterModel, GridFilterOperator, MetricsQueryRange,
+    MetricsStorageBackend, Result, StorageEngineType, StorageStats,
 };
 
 /// Run the shared storage port contract against one metrics/events backend pair.
@@ -383,7 +383,7 @@ async fn event_aggregate_views(events: &dyn EventStorageBackend) -> Result<()> {
         })
         .await?;
     match missing {
-        EventAggregateResult::Slices { slices, headline } => {
+        AggregateData::Slices { slices, headline } => {
             assert!(
                 slices.is_empty() && headline.is_empty(),
                 "missing group field"
@@ -401,7 +401,7 @@ async fn event_aggregate_views(events: &dyn EventStorageBackend) -> Result<()> {
         })
         .await?;
     match pivot {
-        EventAggregateResult::Pivot {
+        AggregateData::Pivot {
             row_fields,
             column_keys,
             rows,
@@ -474,9 +474,9 @@ async fn event_aggregate_beyond_query_cap(events: &dyn EventStorageBackend) -> R
     Ok(())
 }
 
-fn series_total(result: &EventAggregateResult) -> f64 {
+fn series_total(result: &AggregateData) -> f64 {
     match result {
-        EventAggregateResult::TimeSeries { series, .. } => series
+        AggregateData::TimeSeries { series, .. } => series
             .iter()
             .flat_map(|s| s.points.iter())
             .map(|p| p.value)
@@ -485,9 +485,9 @@ fn series_total(result: &EventAggregateResult) -> f64 {
     }
 }
 
-fn slices(result: &EventAggregateResult) -> Vec<(String, f64)> {
+fn slices(result: &AggregateData) -> Vec<(String, f64)> {
     match result {
-        EventAggregateResult::Slices { slices, .. } => {
+        AggregateData::Slices { slices, .. } => {
             slices.iter().map(|s| (s.label.clone(), s.value)).collect()
         }
         other => panic!("expected slices, got {other:?}"),

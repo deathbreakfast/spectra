@@ -339,8 +339,8 @@ pub trait EventStorageBackend: Send + Sync {
     async fn query_aggregate(
         &self,
         _filter: EventsAggregateFilter,
-    ) -> Result<crate::query::EventAggregateResult> {
-        Ok(crate::query::EventAggregateResult::TimeSeries {
+    ) -> Result<crate::query::AggregateData> {
+        Ok(crate::query::AggregateData::TimeSeries {
             series: Vec::new(),
             headline: Vec::new(),
         })

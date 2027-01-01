@@ -7,6 +7,12 @@
 //! - `query_aggregate` loads matching rows and runs [`spectra_core::aggregate_event_rows`]
 //!   (Count and Sum; Pie/Bar need `group_by_field`).
 //! - Uses `parking_lot::RwLock`; contended writes may block the async runtime thread briefly.
+//! - [`MemWarehouse`] runs warehouse plans in Rust; it's the reference the SQL warehouse
+//!   backends must match.
+
+mod warehouse;
+
+pub use warehouse::MemWarehouse;
 
 use std::collections::HashMap;
 
@@ -16,7 +22,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use spectra_core::{
-    aggregate_event_rows, row_matches_filter, EventAggregateResult, EventRow, EventStorageBackend,
+    aggregate_event_rows, row_matches_filter, AggregateData, EventRow, EventStorageBackend,
     EventsAggregateFilter, EventsQueryFilter, GridFilterModel, LabelMatcher, MetricPoint,
     MetricsQueryRange, MetricsStorageBackend, PruneOutcome, Result, StorageEngineType,
     StorageStats,
@@ -334,7 +340,7 @@ impl EventStorageBackend for MemEventsBackend {
         })
     }
 
-    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<EventAggregateResult> {
+    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<AggregateData> {
         let rows = {
             let guard = self.rows.read();
             let scoped: Vec<EventRow> = guard
@@ -473,7 +479,7 @@ mod tests {
             view: spectra_core::EventExploreView::TimeSeries,
         };
         match backend.query_aggregate(filter).await.expect("aggregate") {
-            EventAggregateResult::TimeSeries { series, .. } => {
+            AggregateData::TimeSeries { series, .. } => {
                 let total: f64 = series
                     .iter()
                     .flat_map(|s| s.points.iter())

@@ -5,12 +5,16 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 
+use chrono::{DateTime, Utc};
+
 use crate::error::Result;
 use crate::query::{EventAggregateResult, GridFilterModel};
+use crate::stats::{InMemoryTableStats, SharedTableStats};
 use crate::storage::{
     EventsAggregateFilter, EventsQueryFilter, MetricsQueryRange, NoOpEventBackend,
     NoOpMetricsBackend, SharedEventBackend, SharedMetricsBackend,
 };
+use crate::tier::{Coverage, Freshness, TimeRange};
 
 static GLOBAL_ROUTER: OnceLock<Arc<SpectraRouter>> = OnceLock::new();
 
@@ -46,6 +50,7 @@ pub struct SpectraRouter {
     metrics: RwLock<HashMap<String, SharedMetricsBackend>>,
     default_events: SharedEventBackend,
     default_metrics: SharedMetricsBackend,
+    stats: RwLock<SharedTableStats>,
 }
 
 impl Default for SpectraRouter {
@@ -62,6 +67,7 @@ impl SpectraRouter {
             metrics: RwLock::new(HashMap::new()),
             default_events: Arc::new(NoOpEventBackend),
             default_metrics: Arc::new(NoOpMetricsBackend),
+            stats: RwLock::new(Arc::new(InMemoryTableStats::new())),
         }
     }
 
@@ -75,7 +81,59 @@ impl SpectraRouter {
             metrics: RwLock::new(HashMap::new()),
             default_events,
             default_metrics,
+            stats: RwLock::new(Arc::new(InMemoryTableStats::new())),
         }
+    }
+
+    /// The per-table stats store the write path bumps and query results read.
+    ///
+    /// A new router starts with an [`InMemoryTableStats`].
+    pub fn table_stats(&self) -> SharedTableStats {
+        Arc::clone(&self.stats.read())
+    }
+
+    /// Replaces the per-table stats store.
+    pub fn set_table_stats(&self, store: SharedTableStats) {
+        *self.stats.write() = store;
+    }
+
+    /// How current an events-tier read of `table` is: the newest row in its stats.
+    ///
+    /// Returns `None` when the stats store can't be read, which the UI shows as "Unknown".
+    pub async fn event_freshness(&self, table: &str) -> Option<Freshness> {
+        let now = Utc::now();
+        match self.table_stats().get(table, now).await {
+            Ok(stats) => Some(Freshness::Ingested {
+                newest_row: stats.and_then(|s| s.newest_row),
+                as_of: now,
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, "spectra table stats unreadable");
+                None
+            }
+        }
+    }
+
+    /// How current a counters read is: always live, as of now.
+    pub fn metric_freshness(&self, _name: &str) -> Freshness {
+        Freshness::Live { as_of: Utc::now() }
+    }
+
+    /// Which part of `start..=end` an events-tier read of `table` covers.
+    ///
+    /// Time older than the schema's declared retention comes back as a
+    /// [`crate::CoverageGap::BeforeRetention`] gap. A table with no registered schema or no
+    /// declared retention covers the whole window.
+    pub fn event_coverage(
+        &self,
+        table: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Coverage {
+        let retention = crate::SchemaRegistry::global()
+            .get_schema(table)
+            .and_then(crate::SchemaMetadata::effective_retention_days);
+        Coverage::for_events(TimeRange::new(start, end), retention, Utc::now())
     }
 
     /// Registers a storage backend for an event table.
@@ -159,6 +217,9 @@ impl SpectraRouter {
 
     /// Queries aggregated chart data through the resolved backend.
     ///
+    /// The result carries [`Freshness::Ingested`] from the table's stats and the
+    /// [`Coverage`] of the asked window ([`Self::event_coverage`]).
+    ///
     /// When the table's registered schema classifies a `group_by_field`, `row_fields` entry
     /// or `pivot_field` as PII, its values come back as stand-in labels (`Email 1`,
     /// `Email 2`, …) from [`crate::mask_aggregate_labels`], salted fresh for each call. To get
@@ -196,12 +257,17 @@ impl SpectraRouter {
             }
         }
         let table = filter.table.clone();
+        let coverage = self.event_coverage(&table, filter.start, filter.end);
         let backend = self.resolve_event(&table);
-        let Some(schema) = crate::SchemaRegistry::global().get_schema(&table) else {
-            return backend.query_aggregate(filter).await;
+        let data = match crate::SchemaRegistry::global().get_schema(&table) {
+            None => backend.query_aggregate(filter).await?,
+            Some(schema) => {
+                let data = backend.query_aggregate(filter.clone()).await?;
+                crate::mask_aggregate_labels(data, &filter, schema, salt)
+            }
         };
-        let result = backend.query_aggregate(filter.clone()).await?;
-        Ok(crate::mask_aggregate_labels(result, &filter, schema, salt))
+        let freshness = self.event_freshness(&table).await;
+        Ok(EventAggregateResult::new(data).with_tier_info(freshness, Some(coverage)))
     }
 
     /// Deletes up to `max_rows` rows of `table` matching `filter` through the resolved
