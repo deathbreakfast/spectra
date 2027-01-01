@@ -43,6 +43,7 @@ mod authorize;
 mod checks;
 mod compiled;
 mod error;
+mod mask;
 mod output;
 mod validate;
 
@@ -60,6 +61,7 @@ use crate::query::GridFilterOperator;
 pub use authorize::{AccessNeed, DeniedTable, PlanAuthorizer, TableAccess};
 pub use compiled::{BackendErrorClass, CompiledPlan, LimitKind, RunError};
 pub use error::{NotInWarehouseReason, PlanError};
+pub use mask::{cmp_scalar, cmp_total, key_string, mask_output};
 pub use output::{Bucket, FunnelStep, Measure, PlanOutput, SortKey, StepFilter};
 pub use validate::{ResolvedAlias, ResolvedJoin, ResolvedStep, ValidatedPlan};
 

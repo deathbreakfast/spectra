@@ -32,19 +32,55 @@ pub fn escape_str(s: &str) -> Result<String> {
     Ok(s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// Build the table/time/partition scope clause.
+/// How the engine stores `ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TsColumn {
+    /// RFC 3339 text (TensorBase).
+    #[default]
+    Text,
+    /// `DateTime64(3, 'UTC')` (ClickHouse).
+    DateTime64,
+}
+
+impl TsColumn {
+    /// A literal comparable with the `ts` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] only if the formatted time contains a NUL byte.
+    pub fn literal(self, ts: chrono::DateTime<chrono::Utc>) -> Result<String> {
+        Ok(match self {
+            Self::Text => format!("'{}'", escape_str(&ts.to_rfc3339())?),
+            Self::DateTime64 => format!(
+                "toDateTime64('{}', 3, 'UTC')",
+                escape_str(&crate::client::datetime64_text(ts))?
+            ),
+        })
+    }
+}
+
+/// Build the table/time/partition scope clause for a text `ts` column.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Config`] when `filter.table` is not a valid Spectra identifier.
 pub fn scope_clause(filter: &EventsQueryFilter) -> Result<String> {
+    scope_clause_for(filter, TsColumn::Text)
+}
+
+/// [`scope_clause`] for an engine that stores `ts` as `ts_column`.
+///
+/// # Errors
+///
+/// Returns [`Error::Config`] when `filter.table` is not a valid Spectra identifier.
+pub fn scope_clause_for(filter: &EventsQueryFilter, ts_column: TsColumn) -> Result<String> {
     validate_spectra_ident(&filter.table)?;
     let mut clauses = vec![format!("table_name = '{}'", escape_str(&filter.table)?)];
     if let Some(start) = filter.start {
-        clauses.push(format!("ts >= '{}'", escape_str(&start.to_rfc3339())?));
+        clauses.push(format!("ts >= {}", ts_column.literal(start)?));
     }
     if let Some(end) = filter.end {
-        clauses.push(format!("ts <= '{}'", escape_str(&end.to_rfc3339())?));
+        clauses.push(format!("ts <= {}", ts_column.literal(end)?));
     }
     if let Some(ref p) = filter.partition {
         clauses.push(format!(
@@ -95,7 +131,8 @@ pub fn filter_where_clause(filter: &spectra_core::GridFilterModel) -> Result<Str
 
 fn field_path(field: &str) -> Result<String> {
     if field == "ts" {
-        return Ok("ts".to_string());
+        // Text on both engines, so text operators work on a DateTime64 column too.
+        return Ok("toString(ts)".to_string());
     }
     validate_spectra_ident(field)?;
     Ok(format!(
@@ -224,14 +261,28 @@ pub fn paging_clause(filter: &EventsQueryFilter) -> String {
 /// Returns [`Error::Config`] when the table, group-by, row, pivot, measure, or filter field
 /// is not a valid Spectra identifier, or a filter value contains a NUL byte.
 pub fn aggregate_sql(filter: &EventsAggregateFilter) -> Result<Option<String>> {
+    aggregate_sql_for(filter, TsColumn::Text)
+}
+
+/// [`aggregate_sql`] for an engine that stores `ts` as `ts_column`.
+///
+/// # Errors
+///
+/// As for [`aggregate_sql`].
+pub fn aggregate_sql_for(
+    filter: &EventsAggregateFilter,
+    ts_column: TsColumn,
+) -> Result<Option<String>> {
+    let epoch = match ts_column {
+        TsColumn::Text => "toUnixTimestamp(parseDateTimeBestEffort(ts))",
+        TsColumn::DateTime64 => "toUnixTimestamp(ts)",
+    };
     let (label, required_fields, order) = match filter.view {
         EventExploreView::EventLog => return Ok(None),
         EventExploreView::TimeSeries | EventExploreView::LineChart => {
             let bucket = filter.bucket_secs();
             (
-                format!(
-                    "toString(intDiv(toUnixTimestamp(parseDateTimeBestEffort(ts)), {bucket}) * {bucket})"
-                ),
+                format!("toString(intDiv({epoch}, {bucket}) * {bucket})"),
                 Vec::new(),
                 "label DESC",
             )
@@ -275,13 +326,16 @@ pub fn aggregate_sql(filter: &EventsAggregateFilter) -> Result<Option<String>> {
         }
     };
 
-    let scope = scope_clause(&EventsQueryFilter {
-        table: filter.table.clone(),
-        start: Some(filter.start),
-        end: Some(filter.end),
-        partition: filter.partition.clone(),
-        ..Default::default()
-    })?;
+    let scope = scope_clause_for(
+        &EventsQueryFilter {
+            table: filter.table.clone(),
+            start: Some(filter.start),
+            end: Some(filter.end),
+            partition: filter.partition.clone(),
+            ..Default::default()
+        },
+        ts_column,
+    )?;
     let extra = filter_where_clause(&filter.filter)?;
     let required = required_fields
         .iter()
@@ -411,6 +465,46 @@ mod tests {
     #[test]
     fn escape_quotes_and_backslashes() {
         assert_eq!(escape_str(r"a'b\c").expect("esc"), r"a\'b\\c");
+    }
+
+    #[test]
+    fn datetime64_scope_uses_typed_literals() {
+        let start = chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00.5Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let filter = EventsQueryFilter {
+            table: "t".into(),
+            start: Some(start),
+            ..Default::default()
+        };
+        let sql = scope_clause_for(&filter, TsColumn::DateTime64).expect("scope");
+        assert!(
+            sql.contains("ts >= toDateTime64('2026-11-01 10:00:00.500', 3, 'UTC')"),
+            "{sql}"
+        );
+        let text = scope_clause(&filter).expect("scope");
+        assert!(
+            text.contains("ts >= '2026-11-01T10:00:00.500+00:00'"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn datetime64_aggregate_buckets_the_column_directly() {
+        let sql = aggregate_sql_for(
+            &EventsAggregateFilter {
+                time_bucket_secs: Some(300),
+                ..agg(EventExploreView::TimeSeries)
+            },
+            TsColumn::DateTime64,
+        )
+        .expect("sql")
+        .expect("time series aggregates");
+        assert!(
+            sql.contains("intDiv(toUnixTimestamp(ts), 300) * 300"),
+            "{sql}"
+        );
+        assert!(sql.contains("toDateTime64("), "{sql}");
     }
 
     #[test]

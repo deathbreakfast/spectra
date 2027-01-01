@@ -1,0 +1,38 @@
+<!--
+  Development users for the Spectra warehouse. The passwords here are for the local
+  docker-compose server only; fleet hosts provision their own users and secrets.
+
+  spectra_writer: creates tables, seals, rewrites and deletes.
+  spectra_reader: runs warehouse plans. readonly = 2 allows reads plus the per-run limits
+  Spectra sets (max_rows_to_read, max_execution_time, max_result_rows); the constraints
+  stop a query from raising them above the host's ceiling.
+-->
+<clickhouse>
+    <profiles>
+        <spectra_reader>
+            <readonly>2</readonly>
+            <constraints>
+                <max_rows_to_read>
+                    <max>500000000</max>
+                </max_rows_to_read>
+                <max_execution_time>
+                    <max>600</max>
+                </max_execution_time>
+            </constraints>
+        </spectra_reader>
+    </profiles>
+    <users>
+        <spectra_writer>
+            <password>spectra-dev-writer</password>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+        </spectra_writer>
+        <spectra_reader>
+            <password>spectra-dev-reader</password>
+            <networks><ip>::/0</ip></networks>
+            <profile>spectra_reader</profile>
+            <quota>default</quota>
+        </spectra_reader>
+    </users>
+</clickhouse>

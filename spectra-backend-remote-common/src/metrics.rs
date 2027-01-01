@@ -12,9 +12,11 @@ use spectra_core::{
 
 use crate::client::{
     datetime_to_ch_ts, map_remote, parse_rfc3339_ts, MetricInsertRow, RemoteClient,
+    TypedMetricInsertRow,
 };
 use crate::mem_store::MemStore;
-use crate::query_sql;
+use crate::partitions::prune_day_partitions;
+use crate::query_sql::{self, TsColumn};
 
 #[derive(Clone)]
 enum MetricsInner {
@@ -70,6 +72,16 @@ impl RemoteMetricsBackend {
         })
     }
 
+    /// The remote client, for engine-specific maintenance such as schema migrations.
+    /// `None` for the in-memory test backend.
+    #[must_use]
+    pub fn remote_client(&self) -> Option<&RemoteClient> {
+        match &self.inner {
+            MetricsInner::Remote(client) => Some(client),
+            MetricsInner::Mem(_) => None,
+        }
+    }
+
     /// In-memory backend for unit tests (no remote server required).
     pub fn in_memory_for_test(engine: StorageEngineType) -> Self {
         Self {
@@ -77,7 +89,66 @@ impl RemoteMetricsBackend {
             engine,
         }
     }
+
+    /// ClickHouse stores `ts` as `DateTime64(3, 'UTC')`, partitioned by day; other engines
+    /// keep RFC 3339 text.
+    fn ts_column(&self) -> TsColumn {
+        match self.engine {
+            StorageEngineType::ClickHouse => TsColumn::DateTime64,
+            _ => TsColumn::Text,
+        }
+    }
+
+    /// Writes `(name, kind, value, labels, ts, correlation_id)` rows.
+    async fn insert_remote(
+        &self,
+        client: &RemoteClient,
+        rows: Vec<MetricInsertParts>,
+    ) -> Result<()> {
+        if self.ts_column() == TsColumn::DateTime64 {
+            let mut insert = client
+                .insert_into::<TypedMetricInsertRow>("spectra_metrics")
+                .await?;
+            for (name, kind, value, labels, ts, correlation_id) in rows {
+                insert
+                    .write(&TypedMetricInsertRow {
+                        name,
+                        kind: kind.into(),
+                        value,
+                        labels,
+                        ts,
+                        correlation_id,
+                    })
+                    .await?;
+            }
+            return insert.end().await;
+        }
+        let mut insert = client.insert_metrics().await?;
+        for (name, kind, value, labels, ts, correlation_id) in rows {
+            insert
+                .write(&MetricInsertRow {
+                    name,
+                    kind: kind.into(),
+                    value,
+                    labels,
+                    ts: datetime_to_ch_ts(ts),
+                    correlation_id,
+                })
+                .await
+                .map_err(map_remote)?;
+        }
+        insert.end().await.map_err(map_remote)
+    }
 }
+
+type MetricInsertParts = (
+    String,
+    &'static str,
+    f64,
+    String,
+    DateTime<Utc>,
+    Option<String>,
+);
 
 #[async_trait]
 impl MetricsStorageBackend for RemoteMetricsBackend {
@@ -95,20 +166,15 @@ impl MetricsStorageBackend for RemoteMetricsBackend {
         match &self.inner {
             MetricsInner::Mem(store) => store.record_counter(name, labels, delta, ts),
             MetricsInner::Remote(client) => {
-                let mut insert = client.insert_metrics().await?;
-                insert
-                    .write(&MetricInsertRow {
-                        name: name.to_string(),
-                        kind: "counter".into(),
-                        value: delta as f64,
-                        labels: labels.to_string(),
-                        ts: datetime_to_ch_ts(ts),
-                        correlation_id: None,
-                    })
-                    .await
-                    .map_err(map_remote)?;
-                insert.end().await.map_err(map_remote)?;
-                Ok(())
+                let row = (
+                    name.to_string(),
+                    "counter",
+                    delta as f64,
+                    labels.to_string(),
+                    ts,
+                    None,
+                );
+                self.insert_remote(client, vec![row]).await
             }
         }
     }
@@ -123,20 +189,15 @@ impl MetricsStorageBackend for RemoteMetricsBackend {
         match &self.inner {
             MetricsInner::Mem(store) => store.record_gauge(name, labels, value, ts),
             MetricsInner::Remote(client) => {
-                let mut insert = client.insert_metrics().await?;
-                insert
-                    .write(&MetricInsertRow {
-                        name: name.to_string(),
-                        kind: "gauge".into(),
-                        value,
-                        labels: labels.to_string(),
-                        ts: datetime_to_ch_ts(ts),
-                        correlation_id: None,
-                    })
-                    .await
-                    .map_err(map_remote)?;
-                insert.end().await.map_err(map_remote)?;
-                Ok(())
+                let row = (
+                    name.to_string(),
+                    "gauge",
+                    value,
+                    labels.to_string(),
+                    ts,
+                    None,
+                );
+                self.insert_remote(client, vec![row]).await
             }
         }
     }
@@ -174,27 +235,25 @@ impl MetricsStorageBackend for RemoteMetricsBackend {
                 Ok(())
             }
             MetricsInner::Remote(client) => {
-                let mut insert = client.insert_metrics().await?;
-                for row in rows {
-                    let (kind, value) = if row.kind == "counter" {
-                        ("counter", row.value.as_i64().unwrap_or(0) as f64)
-                    } else {
-                        ("gauge", row.value.as_f64().unwrap_or(0.0))
-                    };
-                    insert
-                        .write(&MetricInsertRow {
-                            name: row.name.clone(),
-                            kind: kind.into(),
+                let parts = rows
+                    .iter()
+                    .map(|row| {
+                        let (kind, value) = if row.kind == "counter" {
+                            ("counter", row.value.as_i64().unwrap_or(0) as f64)
+                        } else {
+                            ("gauge", row.value.as_f64().unwrap_or(0.0))
+                        };
+                        (
+                            row.name.clone(),
+                            kind,
                             value,
-                            labels: row.labels.to_string(),
-                            ts: datetime_to_ch_ts(row.ts),
-                            correlation_id: row.correlation_id.clone(),
-                        })
-                        .await
-                        .map_err(map_remote)?;
-                }
-                insert.end().await.map_err(map_remote)?;
-                Ok(())
+                            row.labels.to_string(),
+                            row.ts,
+                            row.correlation_id.clone(),
+                        )
+                    })
+                    .collect();
+                self.insert_remote(client, parts).await
             }
         }
     }
@@ -205,17 +264,20 @@ impl MetricsStorageBackend for RemoteMetricsBackend {
                 store.prune_metrics(before, max_rows),
                 max_rows,
             )),
-            MetricsInner::Remote(client) => {
-                // A ClickHouse mutation has no row cap and reports no count, so `max_rows`
-                // does not apply here; the time bound is the only limit. `mutations_sync`
-                // makes the call return once the rows are gone, not when the mutation is queued.
-                let cutoff = query_sql::escape_str(&datetime_to_ch_ts(before))?;
-                client
-                    .execute(&format!(
-                        "ALTER TABLE spectra_metrics DELETE WHERE ts < '{cutoff}' \
-                         SETTINGS mutations_sync = 1"
-                    ))
-                    .await?;
+            MetricsInner::Remote(client) if self.ts_column() == TsColumn::DateTime64 => {
+                // Whole days go by dropping their partition; `max_rows` doesn't apply.
+                let deleted = prune_day_partitions(client, "spectra_metrics", "1", before).await?;
+                Ok(PruneOutcome {
+                    deleted,
+                    more: false,
+                })
+            }
+            MetricsInner::Remote(_) => {
+                // TensorBase SQL has no DELETE, so a text-`ts` store can't enforce retention.
+                tracing::warn!(
+                    engine = ?self.engine,
+                    "spectra.prune.unsupported: this store has no row delete; retention is not enforced"
+                );
                 Ok(PruneOutcome::default())
             }
         }
@@ -226,14 +288,13 @@ impl MetricsStorageBackend for RemoteMetricsBackend {
             MetricsInner::Mem(store) => store.query_range(query),
             MetricsInner::Remote(client) => {
                 spectra_core::validate_spectra_ident(&query.metric_name)?;
-                let start = query.start.to_rfc3339();
-                let end = query.end.to_rfc3339();
+                let ts_column = self.ts_column();
                 let sql = format!(
-                    "SELECT value, labels, ts FROM spectra_metrics \
-                     WHERE name = '{}' AND ts >= '{}' AND ts <= '{}' ORDER BY ts ASC",
+                    "SELECT value, labels, toString(ts) AS ts_text FROM spectra_metrics \
+                     WHERE name = '{}' AND ts >= {} AND ts <= {} ORDER BY ts ASC",
                     query_sql::escape_str(&query.metric_name)?,
-                    query_sql::escape_str(&start)?,
-                    query_sql::escape_str(&end)?
+                    ts_column.literal(query.start)?,
+                    ts_column.literal(query.end)?
                 );
                 let rows = client.query_metric_rows(&sql).await?;
                 let mut out = Vec::new();

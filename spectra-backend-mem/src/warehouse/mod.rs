@@ -47,7 +47,6 @@
 //! ```
 
 mod exec;
-mod mask;
 mod output;
 
 use std::collections::{BTreeMap, HashMap};
@@ -364,7 +363,7 @@ impl WarehouseBackend for MemWarehouse {
         };
         let mut rows = rows;
         rows.truncate(limit);
-        mask::mask_output(plan, &mut rows);
+        spectra_core::warehouse::plan::mask_output(plan, &mut rows);
         tracing::debug!(
             tables = ?plan.tables(),
             output_kind = p.output.kind_name(),

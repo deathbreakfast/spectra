@@ -9,11 +9,21 @@ readme = "README.md"
 
 [dependencies]
 async-trait = "0.1"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+clickhouse = { version = "0.15", features = ["chrono"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 spectra-backend-remote-common = { workspace = true }
 spectra-core = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
+tracing = { workspace = true }
+
+[features]
+# Lets the build use plaintext http:// (development, live tests, benchmarks only).
+insecure-plaintext = ["spectra-backend-remote-common/insecure-plaintext"]
+# The contract tests against a running ClickHouse (`SPECTRA_CLICKHOUSE_URL`).
+live = ["insecure-plaintext"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

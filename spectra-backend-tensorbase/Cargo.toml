@@ -15,6 +15,10 @@ spectra-backend-remote-common = { workspace = true }
 spectra-core = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
 
+[features]
+# Lets the build use plaintext tcp:// and http:// (development and live tests only).
+insecure-plaintext = ["spectra-backend-remote-common/insecure-plaintext"]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 spectra-testkit = { path = "../spectra-testkit" }

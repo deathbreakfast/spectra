@@ -6,6 +6,7 @@ use clickhouse::Client as HttpClient;
 use spectra_core::{Error, Result};
 
 use crate::remote_security::{RemoteTransportSecurity, RemoteUrlKind};
+use crate::tls::{https_client, RemoteTls};
 
 /// Redact `userinfo` (credentials) from URLs embedded in error or log text.
 ///
@@ -58,6 +59,54 @@ fn find_userinfo_start(s: &str) -> Option<usize> {
         search_from = after_scheme;
     }
     None
+}
+
+/// A ClickHouse HTTP client for `url`, after the transport policy allows it.
+///
+/// `https://` URLs verify the server certificate with `tls`; `http://` is only reachable in
+/// plaintext builds. Credentials in the URL (`https://user:pass@host:8443`) become the
+/// client's user and password and are removed from the URL it sends to.
+///
+/// # Errors
+///
+/// Returns [`Error::Config`] when the policy refuses `url`, it isn't an HTTP(S) URL, or no
+/// root certificate can be loaded.
+pub fn http_client_for(
+    url: &str,
+    security: RemoteTransportSecurity,
+    tls: &RemoteTls,
+    database: Option<&str>,
+) -> Result<HttpClient> {
+    security.check_url(url)?;
+    let (RemoteUrlKind::Http, http_url) = RemoteUrlKind::parse(url)? else {
+        return Err(Error::config(
+            "expected an https:// URL for the ClickHouse HTTP client",
+        ));
+    };
+    let mut client = if http_url.to_ascii_lowercase().starts_with("https://") {
+        https_client(tls)?
+    } else {
+        HttpClient::default()
+    };
+    // `clickhouse::Client::with_url` does not apply URL userinfo; set credentials explicitly.
+    if let Ok(parsed) = url::Url::parse(http_url) {
+        let mut base = parsed.clone();
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
+        client = client.with_url(base.as_str());
+        if !parsed.username().is_empty() {
+            client = client.with_user(parsed.username());
+        }
+        if let Some(password) = parsed.password() {
+            client = client.with_password(password);
+        }
+    } else {
+        client = client.with_url(http_url);
+    }
+    if let Some(database) = database {
+        client = client.with_database(database);
+    }
+    Ok(client)
 }
 
 pub(crate) fn map_remote(e: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -118,7 +167,7 @@ impl RemoteClient {
         url: &str,
         security: RemoteTransportSecurity,
     ) -> Result<Self> {
-        Self::connect_with_security_and_database(url, security, None).await
+        Self::connect_with_security_and_database(url, security, None, &RemoteTls::default()).await
     }
 
     /// Connect scoped to one database — every query/DDL/insert this client issues targets
@@ -135,7 +184,24 @@ impl RemoteClient {
         database: &str,
         security: RemoteTransportSecurity,
     ) -> Result<Self> {
-        Self::connect_with_security_and_database(url, security, Some(database)).await
+        Self::connect_with_security_and_database(
+            url,
+            security,
+            Some(database),
+            &RemoteTls::default(),
+        )
+        .await
+    }
+
+    /// Connect with every option spelled out: scope, transport policy and how the server's
+    /// certificate is checked.
+    pub async fn connect_with_options(
+        url: &str,
+        database: Option<&str>,
+        security: RemoteTransportSecurity,
+        tls: &RemoteTls,
+    ) -> Result<Self> {
+        Self::connect_with_security_and_database(url, security, database, tls).await
     }
 
     #[tracing::instrument(name = "spectra.remote.connect", skip_all)]
@@ -143,6 +209,7 @@ impl RemoteClient {
         url: &str,
         security: RemoteTransportSecurity,
         database: Option<&str>,
+        tls: &RemoteTls,
     ) -> Result<Self> {
         security.check_url(url)?;
         match RemoteUrlKind::parse(url)? {
@@ -159,31 +226,9 @@ impl RemoteClient {
                     }),
                 })
             }
-            (RemoteUrlKind::Http, http_url) => {
-                // `clickhouse::Client::with_url` does not apply URL userinfo; set
-                // credentials explicitly when present (MVE: http://user:pass@host:8123).
-                let mut client = HttpClient::default();
-                if let Ok(parsed) = url::Url::parse(http_url) {
-                    let mut base = parsed.clone();
-                    let _ = base.set_username("");
-                    let _ = base.set_password(None);
-                    client = client.with_url(base.as_str());
-                    if !parsed.username().is_empty() {
-                        client = client.with_user(parsed.username());
-                    }
-                    if let Some(password) = parsed.password() {
-                        client = client.with_password(password);
-                    }
-                } else {
-                    client = client.with_url(http_url);
-                }
-                if let Some(database) = database {
-                    client = client.with_database(database);
-                }
-                Ok(Self {
-                    inner: ClientInner::Http(client),
-                })
-            }
+            (RemoteUrlKind::Http, _) => Ok(Self {
+                inner: ClientInner::Http(http_client_for(url, security, tls, database)?),
+            }),
         }
     }
 
@@ -255,6 +300,9 @@ impl RemoteClient {
     }
 
     /// Fetch metric rows `(value, labels_json, ts)`.
+    ///
+    /// `sql` selects `value`, `labels` and the time as text aliased `ts_text`
+    /// (`toString(ts) AS ts_text`); read it back with [`parse_rfc3339_ts`].
     #[tracing::instrument(name = "spectra.remote.query_metric_rows", skip_all, fields(sql_len = sql.len()))]
     pub async fn query_metric_rows(&self, sql: &str) -> Result<Vec<(f64, String, String)>> {
         match &self.inner {
@@ -263,7 +311,7 @@ impl RemoteClient {
                 struct MetricRow {
                     value: f64,
                     labels: String,
-                    ts: String,
+                    ts_text: String,
                 }
                 let rows = client
                     .query(sql)
@@ -272,7 +320,7 @@ impl RemoteClient {
                     .map_err(map_remote)?;
                 Ok(rows
                     .into_iter()
-                    .map(|r| (r.value, r.labels, r.ts))
+                    .map(|r| (r.value, r.labels, r.ts_text))
                     .collect())
             }
             ClientInner::Native(endpoint) => {
@@ -291,6 +339,8 @@ impl RemoteClient {
     }
 
     /// Fetch event rows `(fields_json, ts)`.
+    ///
+    /// `sql` selects `fields` and the time as text aliased `ts_text`.
     #[tracing::instrument(name = "spectra.remote.query_event_rows", skip_all, fields(sql_len = sql.len()))]
     pub async fn query_event_rows(&self, sql: &str) -> Result<Vec<(String, String)>> {
         match &self.inner {
@@ -298,14 +348,14 @@ impl RemoteClient {
                 #[derive(clickhouse::Row, serde::Deserialize)]
                 struct EventRow {
                     fields: String,
-                    ts: String,
+                    ts_text: String,
                 }
                 let rows = client
                     .query(sql)
                     .fetch_all::<EventRow>()
                     .await
                     .map_err(map_remote)?;
-                Ok(rows.into_iter().map(|r| (r.fields, r.ts)).collect())
+                Ok(rows.into_iter().map(|r| (r.fields, r.ts_text)).collect())
             }
             ClientInner::Native(endpoint) => {
                 let lines = run_native_select(endpoint, sql).await?;
@@ -359,36 +409,30 @@ impl RemoteClient {
         }
     }
 
-    /// Begin a streaming insert into `spectra_metrics`.
+    /// Begin a streaming insert into `spectra_metrics` (text `ts`, as TensorBase stores it).
     pub async fn insert_metrics(&self) -> Result<RemoteInsert<MetricInsertRow>> {
-        match &self.inner {
-            ClientInner::Http(client) => Ok(RemoteInsert {
-                inner: InsertInner::Http(
-                    client.insert("spectra_metrics").await.map_err(map_remote)?,
-                ),
-            }),
-            ClientInner::Native(endpoint) => Ok(RemoteInsert {
-                inner: InsertInner::Native {
-                    endpoint: endpoint.clone(),
-                    table: "spectra_metrics",
-                    rows: Vec::new(),
-                },
-            }),
-        }
+        self.insert_into("spectra_metrics").await
     }
 
-    /// Begin a streaming insert into `spectra_events`.
+    /// Begin a streaming insert into `spectra_events` (text `ts`, as TensorBase stores it).
     pub async fn insert_events(&self) -> Result<RemoteInsert<EventInsertRow>> {
+        self.insert_into("spectra_events").await
+    }
+
+    /// Begin a streaming insert of `T` rows into `table`.
+    #[allow(private_bounds)] // InsertSqlRow is an internal row helper, not part of the public API
+    pub async fn insert_into<T>(&self, table: &'static str) -> Result<RemoteInsert<T>>
+    where
+        T: clickhouse::Row + InsertSqlRow,
+    {
         match &self.inner {
             ClientInner::Http(client) => Ok(RemoteInsert {
-                inner: InsertInner::Http(
-                    client.insert("spectra_events").await.map_err(map_remote)?,
-                ),
+                inner: InsertInner::Http(client.insert::<T>(table).await.map_err(map_remote)?),
             }),
             ClientInner::Native(endpoint) => Ok(RemoteInsert {
                 inner: InsertInner::Native {
                     endpoint: endpoint.clone(),
-                    table: "spectra_events",
+                    table,
                     rows: Vec::new(),
                 },
             }),
@@ -466,16 +510,58 @@ pub struct EventInsertRow {
     pub correlation_id: Option<String>,
 }
 
+/// Metric insert row for engines that store `ts` as `DateTime64(3, 'UTC')` (ClickHouse).
+#[derive(clickhouse::Row, serde::Serialize, Clone)]
+pub struct TypedMetricInsertRow {
+    /// Metric name.
+    pub name: String,
+    /// `counter` or `gauge`.
+    pub kind: String,
+    /// Numeric value.
+    pub value: f64,
+    /// JSON-encoded labels.
+    pub labels: String,
+    /// Sample time, millisecond precision.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    pub ts: chrono::DateTime<chrono::Utc>,
+    /// Optional correlation identifier.
+    pub correlation_id: Option<String>,
+}
+
+/// Event insert row for engines that store `ts` as `DateTime64(3, 'UTC')` (ClickHouse).
+#[derive(clickhouse::Row, serde::Serialize, Clone)]
+pub struct TypedEventInsertRow {
+    /// Logical event table name.
+    pub table_name: String,
+    /// JSON-encoded fields.
+    pub fields: String,
+    /// Event time, millisecond precision.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    pub ts: chrono::DateTime<chrono::Utc>,
+    /// Optional correlation identifier.
+    pub correlation_id: Option<String>,
+}
+
+/// A `DateTime64(3)` literal body, `2026-11-01 10:00:00.123` (UTC).
+#[must_use]
+pub fn datetime64_text(ts: chrono::DateTime<chrono::Utc>) -> String {
+    ts.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
 /// Format a UTC timestamp for remote storage.
 pub fn datetime_to_ch_ts(ts: chrono::DateTime<chrono::Utc>) -> String {
     ts.to_rfc3339()
 }
 
-/// Parse an RFC3339 timestamp from remote storage.
+/// Parse a timestamp read back from remote storage: RFC 3339 (text `ts` columns) or
+/// ClickHouse's `DateTime64` text form `2026-11-01 10:00:00.123`, taken as UTC.
 pub fn parse_rfc3339_ts(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&chrono::Utc))
-        .map_err(|e| Error::internal(format!("invalid remote timestamp: {e}")))
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&chrono::Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+        .map(|dt| dt.and_utc())
+        .map_err(|e| Error::internal(format!("invalid remote timestamp {s:?}: {e}")))
 }
 
 fn parse_host_port(addr: &str) -> Result<(String, u16)> {
@@ -510,7 +596,7 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-trait InsertSqlRow {
+pub(crate) trait InsertSqlRow: Clone + Send + Sync + 'static {
     fn insert_values_sql(&self) -> String;
 }
 
@@ -544,6 +630,36 @@ impl InsertSqlRow for EventInsertRow {
             fields = sql_quote(&self.fields),
             ts = sql_quote(&self.ts),
             correlation = correlation,
+        )
+    }
+}
+
+fn correlation_sql(id: Option<&String>) -> String {
+    id.map_or_else(|| "NULL".to_string(), |id| sql_quote(id))
+}
+
+impl InsertSqlRow for TypedMetricInsertRow {
+    fn insert_values_sql(&self) -> String {
+        format!(
+            "({}, {}, {}, {}, {}, {})",
+            sql_quote(&self.name),
+            sql_quote(&self.kind),
+            self.value,
+            sql_quote(&self.labels),
+            sql_quote(&datetime64_text(self.ts)),
+            correlation_sql(self.correlation_id.as_ref()),
+        )
+    }
+}
+
+impl InsertSqlRow for TypedEventInsertRow {
+    fn insert_values_sql(&self) -> String {
+        format!(
+            "({}, {}, {}, {})",
+            sql_quote(&self.table_name),
+            sql_quote(&self.fields),
+            sql_quote(&datetime64_text(self.ts)),
+            correlation_sql(self.correlation_id.as_ref()),
         )
     }
 }

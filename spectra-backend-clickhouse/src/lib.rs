@@ -11,6 +11,8 @@
 mod ddl;
 mod events;
 mod metrics;
+mod migrate;
+pub mod warehouse;
 
 pub use events::ClickHouseEventsBackend;
 pub use metrics::ClickHouseMetricsBackend;

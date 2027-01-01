@@ -5,7 +5,10 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use spectra_core::warehouse::plan::{Direction, JoinKind, ResolvedJoin, Sample, WindowPick};
+use spectra_core::warehouse::plan::{
+    cmp_scalar, Direction, JoinKind, ResolvedJoin, Sample, WindowPick,
+};
+pub(super) use spectra_core::warehouse::plan::{cmp_total, key_string};
 use spectra_core::warehouse::WarehouseRow;
 use spectra_core::GridFilterOperator;
 
@@ -36,51 +39,6 @@ pub(super) fn slot_value(slot: Slot<'_>, field: &str) -> Value {
         Slot::Count(n) if field == "count" => json!(n),
         Slot::Count(_) => Value::Null,
     }
-}
-
-/// A join or subject key as text; `None` for nulls and non-scalar values.
-pub(super) fn key_string(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-fn as_time(v: &Value) -> Option<DateTime<Utc>> {
-    v.as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
-}
-
-/// Compares two non-null scalars of the same kind; `None` when they don't compare.
-fn cmp_scalar(left: &Value, right: &Value) -> Option<Ordering> {
-    match (left, right) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-        (Value::String(x), Value::String(y)) => match (as_time(left), as_time(right)) {
-            (Some(lt), Some(rt)) => Some(lt.cmp(&rt)),
-            _ => Some(x.cmp(y)),
-        },
-        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
-        _ => None,
-    }
-}
-
-/// A total order over JSON values for sorting and grouping: null, bool, number, text, other.
-pub(super) fn cmp_total(a: &Value, b: &Value) -> Ordering {
-    fn rank(v: &Value) -> u8 {
-        match v {
-            Value::Null => 0,
-            Value::Bool(_) => 1,
-            Value::Number(_) => 2,
-            Value::String(_) => 3,
-            _ => 4,
-        }
-    }
-    rank(a)
-        .cmp(&rank(b))
-        .then_with(|| cmp_scalar(a, b).unwrap_or(Ordering::Equal))
 }
 
 /// Whether `value` passes `op operand`. A null passes only `is_empty`; text matches are

@@ -15,6 +15,7 @@
 //! - [`MetricInsertRow`] / [`EventInsertRow`] — row shapes for streaming inserts
 //! - [`redact_url_credentials`] — scrub connection secrets from error text
 //! - [`RemoteTransportSecurity`] — TLS-required remote URL policy (`SPECTRA_ALLOW_INSECURE_REMOTE`)
+//! - [`RemoteTls`] / [`https_client`] — certificate checks against system roots or a pinned CA
 //! - [`query_sql`] helpers — validated SQL fragments (`escape_str`, `scope_clause`, …)
 //!
 //! # Prerequisites and gotchas
@@ -23,8 +24,12 @@
 //! - Query builders validate metric/table/field identifiers and clamp event `limit`/`offset`
 //!   (`spectra_core::MAX_EVENT_QUERY_LIMIT`).
 //! - Storage errors pass through [`redact_url_credentials`] so URL userinfo is not echoed.
-//! - Remote connect rejects plaintext `http://` / `tcp://` unless
-//!   `SPECTRA_ALLOW_INSECURE_REMOTE=1` (prefer `https://` / `tcp+tls://`).
+//! - Remote connect refuses plaintext `http://` / `tcp://`. Only builds with the
+//!   `insecure-plaintext` feature (local development, live tests, benchmarks) may use them,
+//!   and only with `SPECTRA_ALLOW_INSECURE_REMOTE=1`. `https://` always verifies the server
+//!   certificate.
+//! - ClickHouse stores `ts` as `DateTime64(3, 'UTC')` in tables partitioned by day, so
+//!   `prune_before` drops whole partitions; TensorBase keeps text `ts` and prunes by mutation.
 //! - `query_aggregate` runs one `GROUP BY` query per chart ([`query_sql::aggregate_sql`]) and
 //!   returns at most [`query_sql::AGGREGATE_GROUP_LIMIT`] groups.
 //! - Label filtering on metric range queries happens client-side after fetch.
@@ -35,13 +40,16 @@ mod client;
 mod events;
 mod mem_store;
 mod metrics;
+mod partitions;
 pub mod query_sql;
 mod remote_security;
+mod tls;
 
 pub use client::{
-    datetime_to_ch_ts, parse_rfc3339_ts, redact_url_credentials, EventInsertRow, MetricInsertRow,
-    RemoteClient,
+    datetime64_text, datetime_to_ch_ts, http_client_for, parse_rfc3339_ts, redact_url_credentials,
+    EventInsertRow, MetricInsertRow, RemoteClient, TypedEventInsertRow, TypedMetricInsertRow,
 };
 pub use events::RemoteEventsBackend;
 pub use metrics::RemoteMetricsBackend;
-pub use remote_security::{RemoteTransportSecurity, ALLOW_INSECURE_REMOTE_ENV};
+pub use remote_security::{RemoteTransportSecurity, ALLOW_INSECURE_REMOTE_ENV, PLAINTEXT_BUILD};
+pub use tls::{https_client, RemoteTls};

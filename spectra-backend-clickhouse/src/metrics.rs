@@ -84,15 +84,17 @@ impl ClickHouseMetricsBackend {
     /// ```
     pub async fn connect_in_store(url: &str, store: &str) -> Result<Self> {
         let database = format!("spectra_{store}");
-        Ok(Self(
-            RemoteMetricsBackend::connect_in_database(
-                url,
-                &database,
-                StorageEngineType::ClickHouse,
-                &crate::ddl::metrics_ddl(),
-            )
-            .await?,
-        ))
+        let backend = RemoteMetricsBackend::connect_in_database(
+            url,
+            &database,
+            StorageEngineType::ClickHouse,
+            &crate::ddl::metrics_ddl(),
+        )
+        .await?;
+        if let Some(client) = backend.remote_client() {
+            crate::migrate::migrate_ts(client, &crate::migrate::METRICS).await?;
+        }
+        Ok(Self(backend))
     }
 
     /// In-memory stub that preserves the ClickHouse engine type for storage-contract tests.

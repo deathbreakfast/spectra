@@ -14,9 +14,11 @@ use spectra_core::{
 
 use crate::client::{
     datetime_to_ch_ts, map_remote, parse_rfc3339_ts, EventInsertRow, RemoteClient,
+    TypedEventInsertRow,
 };
 use crate::mem_store::MemStore;
-use crate::query_sql;
+use crate::partitions::prune_day_partitions;
+use crate::query_sql::{self, TsColumn};
 
 #[derive(Clone)]
 enum EventsInner {
@@ -68,12 +70,63 @@ impl RemoteEventsBackend {
         })
     }
 
+    /// The remote client, for engine-specific maintenance such as schema migrations.
+    /// `None` for the in-memory test backend.
+    #[must_use]
+    pub fn remote_client(&self) -> Option<&RemoteClient> {
+        match &self.inner {
+            EventsInner::Remote(client) => Some(client),
+            EventsInner::Mem(_) => None,
+        }
+    }
+
     /// In-memory backend for unit tests (no remote server required).
     pub fn in_memory_for_test(engine: StorageEngineType) -> Self {
         Self {
             inner: EventsInner::Mem(Arc::new(MemStore::new())),
             engine,
         }
+    }
+
+    /// ClickHouse stores `ts` as `DateTime64(3, 'UTC')`, partitioned by table and day;
+    /// other engines keep RFC 3339 text.
+    fn ts_column(&self) -> TsColumn {
+        match self.engine {
+            StorageEngineType::ClickHouse => TsColumn::DateTime64,
+            _ => TsColumn::Text,
+        }
+    }
+
+    async fn insert_remote(&self, client: &RemoteClient, rows: &[EventWriteRow]) -> Result<()> {
+        if self.ts_column() == TsColumn::DateTime64 {
+            let mut insert = client
+                .insert_into::<TypedEventInsertRow>("spectra_events")
+                .await?;
+            for row in rows {
+                insert
+                    .write(&TypedEventInsertRow {
+                        table_name: row.table.clone(),
+                        fields: row.fields.to_string(),
+                        ts: row.ts,
+                        correlation_id: row.correlation_id.clone(),
+                    })
+                    .await?;
+            }
+            return insert.end().await;
+        }
+        let mut insert = client.insert_events().await?;
+        for row in rows {
+            insert
+                .write(&EventInsertRow {
+                    table_name: row.table.clone(),
+                    fields: row.fields.to_string(),
+                    ts: datetime_to_ch_ts(row.ts),
+                    correlation_id: row.correlation_id.clone(),
+                })
+                .await
+                .map_err(map_remote)?;
+        }
+        insert.end().await.map_err(map_remote)
     }
 }
 
@@ -93,18 +146,13 @@ impl EventStorageBackend for RemoteEventsBackend {
         match &self.inner {
             EventsInner::Mem(store) => store.append_row(table, fields, ts),
             EventsInner::Remote(client) => {
-                let mut insert = client.insert_events().await?;
-                insert
-                    .write(&EventInsertRow {
-                        table_name: table.to_string(),
-                        fields: fields.to_string(),
-                        ts: datetime_to_ch_ts(ts),
-                        correlation_id: correlation_id.map(str::to_string),
-                    })
-                    .await
-                    .map_err(map_remote)?;
-                insert.end().await.map_err(map_remote)?;
-                Ok(())
+                let row = EventWriteRow {
+                    table: table.to_string(),
+                    fields: fields.clone(),
+                    ts,
+                    correlation_id: correlation_id.map(str::to_string),
+                };
+                self.insert_remote(client, std::slice::from_ref(&row)).await
             }
         }
     }
@@ -120,22 +168,7 @@ impl EventStorageBackend for RemoteEventsBackend {
                 }
                 Ok(())
             }
-            EventsInner::Remote(client) => {
-                let mut insert = client.insert_events().await?;
-                for row in rows {
-                    insert
-                        .write(&EventInsertRow {
-                            table_name: row.table.clone(),
-                            fields: row.fields.to_string(),
-                            ts: datetime_to_ch_ts(row.ts),
-                            correlation_id: row.correlation_id.clone(),
-                        })
-                        .await
-                        .map_err(map_remote)?;
-                }
-                insert.end().await.map_err(map_remote)?;
-                Ok(())
-            }
+            EventsInner::Remote(client) => self.insert_remote(client, rows).await,
         }
     }
 
@@ -150,20 +183,24 @@ impl EventStorageBackend for RemoteEventsBackend {
                 store.prune_events(table, before, max_rows),
                 max_rows,
             )),
-            EventsInner::Remote(client) => {
+            EventsInner::Remote(client) if self.ts_column() == TsColumn::DateTime64 => {
                 spectra_core::validate_spectra_ident(table)?;
-                // A ClickHouse mutation has no row cap and reports no count, so `max_rows`
-                // does not apply here; the time bound is the only limit. `mutations_sync`
-                // makes the call return once the rows are gone, not when the mutation is queued.
-                let table = query_sql::escape_str(table)?;
-                let cutoff = query_sql::escape_str(&datetime_to_ch_ts(before))?;
-                client
-                    .execute(&format!(
-                        "ALTER TABLE spectra_events DELETE \
-                         WHERE table_name = '{table}' AND ts < '{cutoff}' \
-                         SETTINGS mutations_sync = 1"
-                    ))
-                    .await?;
+                // Whole days go by dropping their partition; `max_rows` doesn't apply, since a
+                // partition drop is one metadata step however many rows it holds.
+                let scope = format!("table_name = '{}'", query_sql::escape_str(table)?);
+                let deleted =
+                    prune_day_partitions(client, "spectra_events", &scope, before).await?;
+                Ok(PruneOutcome {
+                    deleted,
+                    more: false,
+                })
+            }
+            EventsInner::Remote(_) => {
+                // TensorBase SQL has no DELETE, so a text-`ts` store can't enforce retention.
+                tracing::warn!(
+                    engine = ?self.engine,
+                    "spectra.prune.unsupported: this store has no row delete; retention is not enforced"
+                );
                 Ok(PruneOutcome::default())
             }
         }
@@ -205,12 +242,13 @@ impl EventStorageBackend for RemoteEventsBackend {
         match &self.inner {
             EventsInner::Mem(store) => store.query_rows(filter),
             EventsInner::Remote(client) => {
-                let scope = query_sql::scope_clause(&filter)?;
+                let scope = query_sql::scope_clause_for(&filter, self.ts_column())?;
                 let extra = query_sql::filter_where_clause(&filter.filter)?;
                 let order = query_sql::order_clause(&filter)?;
                 let paging = query_sql::paging_clause(&filter);
                 let sql = format!(
-                    "SELECT fields, ts FROM spectra_events WHERE {scope}{extra} {order} {paging}"
+                    "SELECT fields, toString(ts) AS ts_text FROM spectra_events \
+                     WHERE {scope}{extra} {order} {paging}"
                 );
                 let rows = client.query_event_rows(&sql).await?;
                 let mut out = Vec::new();
@@ -255,7 +293,7 @@ impl EventStorageBackend for RemoteEventsBackend {
                 Ok(aggregate_event_rows(filter.view, &filter, &rows))
             }
             EventsInner::Remote(client) => {
-                let Some(sql) = query_sql::aggregate_sql(&filter)? else {
+                let Some(sql) = query_sql::aggregate_sql_for(&filter, self.ts_column())? else {
                     return Ok(aggregate_event_rows(filter.view, &filter, &[]));
                 };
                 let groups = client.query_aggregate_rows(&sql).await?;

@@ -3,13 +3,22 @@
 use spectra_core::{Error, Result};
 
 /// Environment opt-in for plaintext remote endpoints (development/CI only).
+///
+/// Only honored by builds that allow plaintext at all; see [`PLAINTEXT_BUILD`].
 pub const ALLOW_INSECURE_REMOTE_ENV: &str = "SPECTRA_ALLOW_INSECURE_REMOTE";
+
+/// Whether this build may connect over plaintext (`http://`, `tcp://`) at all.
+///
+/// True only in this crate's own unit tests and in builds with the `insecure-plaintext`
+/// cargo feature, which local development, the live contract tests and the benchmarks turn
+/// on. Every other build refuses plaintext whatever the environment says.
+pub const PLAINTEXT_BUILD: bool = cfg!(any(test, feature = "insecure-plaintext"));
 
 /// How Spectra may connect to a remote ClickHouse-compatible engine.
 ///
-/// Production hosts should use [`Self::RequireTls`]. Plaintext endpoints
-/// (`http://`, `tcp://`) require an explicit [`Self::AllowInsecurePlaintext`] opt-in via
-/// [`ALLOW_INSECURE_REMOTE_ENV`].
+/// Production hosts use [`Self::RequireTls`]. Plaintext endpoints (`http://`, `tcp://`) need a
+/// build with the `insecure-plaintext` feature ([`PLAINTEXT_BUILD`]) and an explicit
+/// [`Self::AllowInsecurePlaintext`] opt-in via [`ALLOW_INSECURE_REMOTE_ENV`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RemoteTransportSecurity {
     /// Reject plaintext remote URLs; prefer `https://` or `tcp+tls://`.
@@ -35,19 +44,31 @@ impl RemoteTransportSecurity {
         matches!(self, Self::AllowInsecurePlaintext)
     }
 
-    /// Fail closed when `url` looks like plaintext and insecure opt-in is absent.
+    /// Fail closed when `url` looks like plaintext and plaintext isn't allowed.
     ///
     /// TLS-oriented schemes: `https://`, `tcp+tls://`, `tcps://`. Plaintext
-    /// (`http://`, `tcp://`, unknown) require [`Self::AllowInsecurePlaintext`].
+    /// (`http://`, `tcp://`, unknown) needs a [`PLAINTEXT_BUILD`] and
+    /// [`Self::AllowInsecurePlaintext`].
     ///
     /// When plaintext is allowed and the URL is non-TLS, emits an explicit `tracing` warning.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Config`] when plaintext would be used without opt-in.
+    /// Returns [`Error::Config`] when plaintext would be used in a build without the
+    /// `insecure-plaintext` feature, or without the opt-in.
     pub fn check_url(self, url: &str) -> Result<()> {
+        self.check_url_in(url, PLAINTEXT_BUILD)
+    }
+
+    fn check_url_in(self, url: &str, plaintext_build: bool) -> Result<()> {
         if url_looks_tls(url) {
             return Ok(());
+        }
+        if !plaintext_build {
+            return Err(Error::config(
+                "plaintext remote URL refused: this build only connects over https:// or \
+                 tcp+tls://. Local development builds enable the insecure-plaintext feature",
+            ));
         }
         if self.allows_plaintext() {
             tracing::warn!(
@@ -175,6 +196,19 @@ mod tests {
         RemoteTransportSecurity::AllowInsecurePlaintext
             .check_url("tcp://127.0.0.1:9528")
             .expect("insecure ok");
+    }
+
+    #[test]
+    fn release_builds_refuse_plaintext_even_with_opt_in() {
+        for url in ["http://127.0.0.1:8123", "tcp://127.0.0.1:9528"] {
+            let err = RemoteTransportSecurity::AllowInsecurePlaintext
+                .check_url_in(url, false)
+                .expect_err("plaintext refused without the feature");
+            assert!(err.to_string().contains("insecure-plaintext"), "{err}");
+        }
+        RemoteTransportSecurity::RequireTls
+            .check_url_in("https://clickhouse.example:8443", false)
+            .expect("https still ok");
     }
 
     #[test]
