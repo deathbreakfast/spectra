@@ -7,6 +7,11 @@
 //! - `query_aggregate` loads matching rows and runs [`spectra_core::aggregate_event_rows`]
 //!   (same Count/Sum and Pie/Bar group-by behavior as the mem backend).
 //! - Default event query limit is 1000 rows when `limit` is unset.
+//! - [`SqliteWarehouse`] is the warehouse tier in a second file, `spectra_warehouse.db`.
+
+pub mod warehouse;
+
+pub use warehouse::SqliteWarehouse;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
