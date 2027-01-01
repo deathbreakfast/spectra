@@ -12,6 +12,10 @@
 //! - **Query DTOs** — [`MetricsQuery`], [`EventQuery`], grid filters, and map helpers.
 //! - **Input validation** — [`validate_spectra_ident`] for metric/table/field tokens;
 //!   [`clamp_event_paging`] bounds event query `limit`/`offset`.
+//! - **Tiers** — [`Freshness`] and [`Coverage`] on every query result ([`tier`]); per-table
+//!   volume and freshness in [`TableStats`], kept by the write path.
+//! - **Warehouse** — the [`warehouse::WarehouseBackend`] port and typed join plans
+//!   ([`warehouse::plan::WarehousePlan`]) for sealed daily shards.
 //! - **Field classification** — [`FieldClassification`] plus [`mask_field_value`] for host/UI
 //!   display (PII / console safety); [`rows_to_event_result`] masks PII fields itself. Query authz remains a host concern.
 //!
@@ -56,11 +60,14 @@ mod router;
 mod schema;
 mod sink;
 mod sinks;
+mod stats;
 mod storage;
 mod test_util;
+pub mod tier;
 mod topic;
 mod types;
 mod validate;
+pub mod warehouse;
 
 pub use callsite::{callsite_value, module_path_from_file};
 pub use classification::{
@@ -83,11 +90,12 @@ pub use event_filter::{
     row_matches_partition, select_event_rows, sort_event_rows,
 };
 pub use query::{
-    EventAggregateRequest, EventAggregateResult, EventAggregationSpec, EventExploreView,
-    EventGridRow, EventMeasure, EventQuery, EventQueryResult, GridColumnDto, GridFilterItem,
-    GridFilterModel, GridFilterOperator, GridLogicOperator, GridPaginationModel, GridSortDirection,
-    GridSortItem, LabelMatcher, MetricPointDto, MetricsQuery, MetricsQueryResult, PartitionKind,
-    SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto, StatCardDto, TimeSeriesDto,
+    AggregateData, EventAggregateRequest, EventAggregateResult, EventAggregationSpec,
+    EventExploreView, EventGridRow, EventMeasure, EventQuery, EventQueryResult, GridColumnDto,
+    GridFilterItem, GridFilterModel, GridFilterOperator, GridLogicOperator, GridPaginationModel,
+    GridSortDirection, GridSortItem, LabelMatcher, MetricPointDto, MetricsQuery,
+    MetricsQueryResult, PartitionKind, SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto,
+    StatCardDto, TimeSeriesDto,
 };
 pub use query_map::{
     aggregate_event_rows, aggregate_request_to_filter, aggregate_rows_to_result,
@@ -108,6 +116,7 @@ pub use router::SpectraRouter;
 pub use schema::{EVENTS_TABLE, METRICS_TABLE};
 pub use sink::SpectraSink;
 pub use sinks::{ChainedSink, CountingSink, NdjsonFileSink, NoOpSink, RecordingSink};
+pub use stats::{InMemoryTableStats, SharedTableStats, StatsDelta, TableStats, TableStatsStore};
 pub use storage::{
     EventRow, EventStorageBackend, EventWriteRow, EventsAggregateFilter, EventsQueryFilter,
     MetricPoint, MetricWriteRow, MetricsQueryRange, MetricsStorageBackend, NoOpEventBackend,
@@ -115,6 +124,7 @@ pub use storage::{
     StorageStats,
 };
 pub use test_util::{reset_config_and_sink_for_test, GLOBAL_TEST_LOCK};
+pub use tier::{day_start, Coverage, CoverageGap, Freshness, SealBlockReason, TimeRange};
 pub use topic::{event_topic, metric_topic};
 pub use types::{MetricEmit, MetricKind, SpectraEvent};
 pub use validate::{

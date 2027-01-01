@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use spectra_core::{
-    aggregate_event_rows, aggregate_rows_to_result, pivot_from_cells, Error, EventAggregateResult,
+    aggregate_event_rows, aggregate_rows_to_result, pivot_from_cells, AggregateData, Error,
     EventExploreView, EventRow, EventStorageBackend, EventWriteRow, EventsAggregateFilter,
     EventsQueryFilter, GridFilterModel, PivotCell, PruneOutcome, Result, StorageEngineType,
     StorageStats, PIVOT_BLANK_LABEL,
@@ -240,7 +240,7 @@ impl EventStorageBackend for RemoteEventsBackend {
         }
     }
 
-    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<EventAggregateResult> {
+    async fn query_aggregate(&self, filter: EventsAggregateFilter) -> Result<AggregateData> {
         match &self.inner {
             EventsInner::Mem(store) => {
                 let rows = store.scoped_rows(&filter.table, filter.start, filter.end);
@@ -270,7 +270,7 @@ impl EventStorageBackend for RemoteEventsBackend {
 fn aggregate_result_from_groups(
     filter: &EventsAggregateFilter,
     groups: Vec<(String, f64)>,
-) -> Result<EventAggregateResult> {
+) -> Result<AggregateData> {
     match filter.view {
         EventExploreView::EventLog => Ok(aggregate_event_rows(filter.view, filter, &[])),
         EventExploreView::TimeSeries | EventExploreView::LineChart => {
@@ -303,7 +303,7 @@ fn aggregate_result_from_groups(
             let only_blank =
                 matches!(groups.as_slice(), [(label, _)] if label == PIVOT_BLANK_LABEL);
             if groups.is_empty() || only_blank {
-                return Ok(EventAggregateResult::Slices {
+                return Ok(AggregateData::Slices {
                     slices: Vec::new(),
                     headline: Vec::new(),
                 });
@@ -377,7 +377,7 @@ mod tests {
         match aggregate_result_from_groups(&agg(EventExploreView::TimeSeries), groups)
             .expect("time series")
         {
-            EventAggregateResult::TimeSeries { series, headline } => {
+            AggregateData::TimeSeries { series, headline } => {
                 let points: Vec<(i64, f64)> = series[0]
                     .points
                     .iter()
@@ -411,14 +411,14 @@ mod tests {
         )
         .expect("slices")
         {
-            EventAggregateResult::Slices { slices, .. } => {
+            AggregateData::Slices { slices, .. } => {
                 let labels: Vec<&str> = slices.iter().map(|s| s.label.as_str()).collect();
                 assert_eq!(labels, vec!["info", "warn"]);
             }
             other => panic!("expected slices, got {other:?}"),
         }
         match aggregate_result_from_groups(&filter, Vec::new()).expect("empty slices") {
-            EventAggregateResult::Slices { slices, headline } => {
+            AggregateData::Slices { slices, headline } => {
                 assert!(slices.is_empty() && headline.is_empty());
             }
             other => panic!("expected slices, got {other:?}"),
@@ -432,7 +432,7 @@ mod tests {
             (r#"["us","(blank)"]"#.to_string(), 1.0),
         ];
         match aggregate_result_from_groups(&agg(EventExploreView::Table), groups).expect("pivot") {
-            EventAggregateResult::Pivot {
+            AggregateData::Pivot {
                 column_keys, rows, ..
             } => {
                 assert_eq!(column_keys, vec!["info", "(blank)"]);
@@ -470,7 +470,7 @@ mod tests {
             ..agg(EventExploreView::PieChart)
         };
         match backend.query_aggregate(filter).await.expect("aggregate") {
-            EventAggregateResult::Slices { slices, .. } => {
+            AggregateData::Slices { slices, .. } => {
                 let got: Vec<(&str, f64)> =
                     slices.iter().map(|s| (s.label.as_str(), s.value)).collect();
                 assert_eq!(got, vec![("info", 2.0), ("warn", 1.0)]);

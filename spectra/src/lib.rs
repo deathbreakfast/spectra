@@ -512,7 +512,7 @@ pub use spectra_runtime::{
 };
 
 #[cfg(feature = "mem")]
-pub use spectra_backend_mem::{MemEventsBackend, MemMetricsBackend};
+pub use spectra_backend_mem::{MemEventsBackend, MemMetricsBackend, MemWarehouse};
 
 #[cfg(feature = "sqlite")]
 pub use spectra_backend_sqlite::{SqliteEventsBackend, SqliteMetricsBackend};

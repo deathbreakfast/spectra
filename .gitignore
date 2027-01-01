@@ -8,3 +8,6 @@
 # Local bench output; decision-grade results aren't kept in this repo
 /profiling/spectra-bench/reports/*
 !/profiling/spectra-bench/reports/README.md
+
+# Coverage output from the CI coverage lane
+lcov.info

@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::query::EventAggregateResult;
+use crate::query::AggregateData;
 use crate::registry::SchemaMetadata;
 use crate::storage::EventsAggregateFilter;
 
@@ -186,11 +186,11 @@ fn stand_in_noun(field: &str) -> String {
 /// does not classify as PII, time series and placeholder labels are left alone.
 #[must_use]
 pub fn mask_aggregate_labels(
-    mut result: EventAggregateResult,
+    mut result: AggregateData,
     filter: &EventsAggregateFilter,
     schema: &SchemaMetadata,
     salt: u64,
-) -> EventAggregateResult {
+) -> AggregateData {
     let is_pii = |name: &str| {
         schema
             .fields
@@ -198,7 +198,7 @@ pub fn mask_aggregate_labels(
             .any(|f| f.name == name && f.classification.pii)
     };
     match &mut result {
-        EventAggregateResult::Slices { slices, .. } => {
+        AggregateData::Slices { slices, .. } => {
             if let Some(field) = filter.group_by_field_name().filter(|f| is_pii(f)) {
                 let labels = stand_in_labels(field, slices.iter().map(|s| s.label.as_str()), salt);
                 for slice in slices.iter_mut() {
@@ -206,7 +206,7 @@ pub fn mask_aggregate_labels(
                 }
             }
         }
-        EventAggregateResult::Pivot {
+        AggregateData::Pivot {
             row_fields,
             column_keys,
             rows,
@@ -235,7 +235,7 @@ pub fn mask_aggregate_labels(
                 }
             }
         }
-        EventAggregateResult::TimeSeries { .. } => {}
+        AggregateData::TimeSeries { .. } => {}
     }
     result
 }
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn mask_aggregate_labels_relabels_pii_slices_only() {
         use crate::query::SliceDto;
-        let slices = |labels: &[&str]| EventAggregateResult::Slices {
+        let slices = |labels: &[&str]| AggregateData::Slices {
             slices: labels
                 .iter()
                 .map(|l| SliceDto {
@@ -412,7 +412,7 @@ mod tests {
             &schema(),
             9,
         );
-        let EventAggregateResult::Slices { slices: got, .. } = out else {
+        let AggregateData::Slices { slices: got, .. } = out else {
             panic!("slices");
         };
         let mut labels: Vec<&str> = got.iter().map(|s| s.label.as_str()).collect();
@@ -425,7 +425,7 @@ mod tests {
             &schema(),
             9,
         );
-        let EventAggregateResult::Slices { slices: got, .. } = out else {
+        let AggregateData::Slices { slices: got, .. } = out else {
             panic!("slices");
         };
         assert_eq!(got[0].label, "7");
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn mask_aggregate_labels_relabels_pii_pivot_rows_and_columns() {
         use crate::query::PivotRowDto;
-        let result = EventAggregateResult::Pivot {
+        let result = AggregateData::Pivot {
             row_fields: vec!["email".into(), "count".into()],
             column_keys: vec!["41".into(), "52".into(), "(other)".into()],
             rows: vec![
@@ -455,7 +455,7 @@ mod tests {
             &schema(),
             3,
         );
-        let EventAggregateResult::Pivot {
+        let AggregateData::Pivot {
             column_keys, rows, ..
         } = out
         else {

@@ -4,10 +4,10 @@ use chrono::Utc;
 use serde_json::{json, Value};
 
 use crate::query::{
-    EventAggregateRequest, EventAggregateResult, EventExploreView, EventGridRow, EventMeasure,
-    EventQuery, EventQueryResult, GridColumnDto, GridSortDirection, MetricsQuery,
-    MetricsQueryResult, PivotRowDto, SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto,
-    StatCardDto, TimeSeriesDto,
+    AggregateData, EventAggregateRequest, EventExploreView, EventGridRow, EventMeasure, EventQuery,
+    EventQueryResult, GridColumnDto, GridSortDirection, MetricsQuery, MetricsQueryResult,
+    PivotRowDto, SchemaDetailDto, SchemaFieldDto, SchemaListItem, SliceDto, StatCardDto,
+    TimeSeriesDto,
 };
 use crate::registry::{LoggingKind, SchemaMetadata, SchemaRegistry};
 use crate::storage::{EventRow, EventsAggregateFilter, EventsQueryFilter, MetricPoint};
@@ -94,11 +94,7 @@ fn event_result_with_schema(
             }
         })
         .collect();
-    EventQueryResult {
-        rows: grid_rows,
-        columns,
-        row_count,
-    }
+    EventQueryResult::new(grid_rows, columns, row_count)
 }
 
 fn schema_columns(meta: &SchemaMetadata) -> Vec<GridColumnDto> {
@@ -188,7 +184,7 @@ pub fn points_to_metrics_result(points: Vec<MetricPoint>) -> MetricsQueryResult 
             .collect(),
     }];
     let headline = metrics_headline(&points);
-    MetricsQueryResult { series, headline }
+    MetricsQueryResult::new(series, headline)
 }
 
 fn metrics_headline(points: &[MetricPoint]) -> Vec<StatCardDto> {
@@ -234,7 +230,7 @@ pub fn aggregate_rows_to_result(
     view: EventExploreView,
     rows: Vec<Value>,
     measure: EventMeasure,
-) -> EventAggregateResult {
+) -> AggregateData {
     match view {
         EventExploreView::TimeSeries | EventExploreView::LineChart => {
             let mut points = Vec::new();
@@ -264,7 +260,7 @@ pub fn aggregate_rows_to_result(
                     value: format!("{measure:?}"),
                 },
             ];
-            EventAggregateResult::TimeSeries {
+            AggregateData::TimeSeries {
                 series: vec![TimeSeriesDto {
                     labels: json!({}),
                     points,
@@ -299,13 +295,13 @@ pub fn aggregate_rows_to_result(
                     value: format!("{measure:?}"),
                 },
             ];
-            EventAggregateResult::Slices { slices, headline }
+            AggregateData::Slices { slices, headline }
         }
-        EventExploreView::EventLog => EventAggregateResult::TimeSeries {
+        EventExploreView::EventLog => AggregateData::TimeSeries {
             series: Vec::new(),
             headline: Vec::new(),
         },
-        EventExploreView::Table => EventAggregateResult::Pivot {
+        EventExploreView::Table => AggregateData::Pivot {
             row_fields: Vec::new(),
             column_keys: Vec::new(),
             rows: Vec::new(),
@@ -331,7 +327,7 @@ pub fn aggregate_rows_to_result(
 /// use serde_json::json;
 /// use spectra_core::{
 ///     aggregate_event_rows, EventExploreView, EventMeasure, EventRow, EventsAggregateFilter,
-///     EventAggregateResult, GridFilterModel,
+///     AggregateData, GridFilterModel,
 /// };
 ///
 /// let end = Utc::now();
@@ -362,7 +358,7 @@ pub fn aggregate_rows_to_result(
 /// };
 /// let result = aggregate_event_rows(filter.view, &filter, &rows);
 /// match result {
-///     EventAggregateResult::Slices { slices, .. } => {
+///     AggregateData::Slices { slices, .. } => {
 ///         assert_eq!(slices.len(), 2);
 ///     }
 ///     other => panic!("expected slices, got {other:?}"),
@@ -372,9 +368,9 @@ pub fn aggregate_event_rows(
     view: EventExploreView,
     filter: &EventsAggregateFilter,
     rows: &[EventRow],
-) -> EventAggregateResult {
+) -> AggregateData {
     match view {
-        EventExploreView::EventLog => EventAggregateResult::TimeSeries {
+        EventExploreView::EventLog => AggregateData::TimeSeries {
             series: Vec::new(),
             headline: Vec::new(),
         },
@@ -403,7 +399,7 @@ pub fn aggregate_event_rows(
         }
         EventExploreView::PieChart | EventExploreView::BarChart => {
             let Some(group_field) = filter.group_by_field_name() else {
-                return EventAggregateResult::Slices {
+                return AggregateData::Slices {
                     slices: Vec::new(),
                     headline: Vec::new(),
                 };
@@ -424,7 +420,7 @@ pub fn aggregate_event_rows(
                 *groups.entry(label).or_insert(0.0) += contrib;
             }
             if !saw_field {
-                return EventAggregateResult::Slices {
+                return AggregateData::Slices {
                     slices: Vec::new(),
                     headline: Vec::new(),
                 };
@@ -464,10 +460,7 @@ pub struct PivotCell {
     pub value: f64,
 }
 
-fn aggregate_table_pivot(
-    filter: &EventsAggregateFilter,
-    rows: &[EventRow],
-) -> EventAggregateResult {
+fn aggregate_table_pivot(filter: &EventsAggregateFilter, rows: &[EventRow]) -> AggregateData {
     let row_fields = filter.row_field_names();
     let pivot_field = filter.pivot_field_name();
     let cells = rows.iter().filter_map(|row| {
@@ -502,10 +495,10 @@ fn aggregate_table_pivot(
 pub fn pivot_from_cells(
     filter: &EventsAggregateFilter,
     cells: impl IntoIterator<Item = PivotCell>,
-) -> EventAggregateResult {
+) -> AggregateData {
     let row_fields = filter.row_field_names();
     if row_fields.is_empty() {
-        return EventAggregateResult::Pivot {
+        return AggregateData::Pivot {
             row_fields: Vec::new(),
             column_keys: Vec::new(),
             rows: Vec::new(),
@@ -607,7 +600,7 @@ pub fn pivot_from_cells(
         },
     ];
 
-    EventAggregateResult::Pivot {
+    AggregateData::Pivot {
         row_fields,
         column_keys,
         rows: pivot_rows,
@@ -702,7 +695,7 @@ mod aggregate_event_rows_tests {
         );
         let rows = vec![row(5, "info", 10), row(4, "warn", 3), row(3, "info", 5)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::TimeSeries { series, .. } => {
+            AggregateData::TimeSeries { series, .. } => {
                 let total: f64 = series
                     .iter()
                     .flat_map(|s| s.points.iter())
@@ -725,7 +718,7 @@ mod aggregate_event_rows_tests {
         );
         let rows = vec![row(5, "info", 10), row(4, "warn", 3), row(3, "info", 5)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::TimeSeries { series, .. } => {
+            AggregateData::TimeSeries { series, .. } => {
                 let total: f64 = series
                     .iter()
                     .flat_map(|s| s.points.iter())
@@ -748,7 +741,7 @@ mod aggregate_event_rows_tests {
         );
         let rows = vec![row(5, "info", 10), row(4, "warn", 3), row(3, "info", 5)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Slices { slices, .. } => {
+            AggregateData::Slices { slices, .. } => {
                 assert!(slices.len() >= 2, "{slices:?}");
                 let labels: Vec<_> = slices.iter().map(|s| s.label.as_str()).collect();
                 assert!(labels.contains(&"info"));
@@ -773,7 +766,7 @@ mod aggregate_event_rows_tests {
         null.fields = json!({"severity": null});
         let rows = vec![row(5, "info", 10), old, null];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Slices { slices, headline } => {
+            AggregateData::Slices { slices, headline } => {
                 let got: Vec<_> = slices.iter().map(|s| (s.label.as_str(), s.value)).collect();
                 assert_eq!(got, vec![(PIVOT_BLANK_LABEL, 2.0), ("info", 1.0)]);
                 assert_eq!(headline[1].value, "3");
@@ -793,7 +786,7 @@ mod aggregate_event_rows_tests {
         );
         let rows = vec![row(1, "info", 1)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Slices { slices, headline } => {
+            AggregateData::Slices { slices, headline } => {
                 assert!(slices.is_empty() && headline.is_empty());
             }
             other => panic!("expected empty slices: {other:?}"),
@@ -811,7 +804,7 @@ mod aggregate_event_rows_tests {
         );
         let rows = vec![row(1, "info", 1)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Slices { slices, headline } => {
+            AggregateData::Slices { slices, headline } => {
                 assert!(slices.is_empty());
                 assert!(headline.is_empty());
             }
@@ -829,7 +822,7 @@ mod aggregate_event_rows_tests {
             Some(3600),
         );
         match aggregate_event_rows(f.view, &f, &[]) {
-            EventAggregateResult::TimeSeries { series, .. } => {
+            AggregateData::TimeSeries { series, .. } => {
                 assert!(
                     series.iter().all(|s| s.points.is_empty())
                         || series.is_empty()
@@ -887,7 +880,7 @@ mod aggregate_event_rows_tests {
             },
         ];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Pivot {
+            AggregateData::Pivot {
                 row_fields,
                 column_keys,
                 rows: pivot_rows,
@@ -912,7 +905,7 @@ mod aggregate_event_rows_tests {
         let f = table_filter(EventMeasure::Sum, Some("value"), &["severity"], None);
         let rows = vec![row(5, "info", 10), row(4, "warn", 3), row(3, "info", 5)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Pivot {
+            AggregateData::Pivot {
                 column_keys,
                 rows: pivot_rows,
                 ..
@@ -945,7 +938,7 @@ mod aggregate_event_rows_tests {
             ],
         );
         match result {
-            EventAggregateResult::Pivot {
+            AggregateData::Pivot {
                 column_keys,
                 rows: pivot_rows,
                 headline,
@@ -983,7 +976,7 @@ mod aggregate_event_rows_tests {
             }],
         );
         match result {
-            EventAggregateResult::Pivot { column_keys, .. } => {
+            AggregateData::Pivot { column_keys, .. } => {
                 assert_eq!(column_keys, vec!["bytes"]);
             }
             other => panic!("expected pivot: {other:?}"),
@@ -1011,7 +1004,7 @@ mod aggregate_event_rows_tests {
         let f = table_filter(EventMeasure::Count, None, &[], None);
         let rows = vec![row(5, "info", 10)];
         match aggregate_event_rows(f.view, &f, &rows) {
-            EventAggregateResult::Pivot {
+            AggregateData::Pivot {
                 rows: pivot_rows, ..
             } => {
                 assert!(pivot_rows.is_empty());

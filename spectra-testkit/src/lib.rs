@@ -23,6 +23,7 @@ mod runner;
 mod scenario;
 mod shard;
 mod storage_contract;
+mod warehouse_contract;
 
 use anyhow::Result;
 
@@ -45,6 +46,10 @@ pub use shard::{
     tensorbase_url_sharded,
 };
 pub use storage_contract::run_storage_contract;
+pub use warehouse_contract::{
+    fixture_day, run_fixture_plan, run_warehouse_contract, seed_warehouse_fixtures,
+    warehouse_cases, warehouse_fixture_catalog, AllowAllTables, WarehouseCase,
+};
 
 /// Install one matrix row for bench workloads (holds process-wide test lock).
 pub async fn install_bench_matrix(

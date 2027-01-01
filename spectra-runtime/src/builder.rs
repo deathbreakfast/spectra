@@ -456,7 +456,15 @@ impl SpectraBuilder {
         let router = build_router(metrics, events, self.store_metrics, self.store_events);
         let router = Arc::new(router);
         let write_router = write_router.unwrap_or_else(|| Arc::clone(&router));
+        // Writes and reads share one stats store, so freshness reflects what was written.
+        write_router.set_table_stats(router.table_stats());
         SpectraRouter::set_global(Arc::clone(&router));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move {
+                crate::persist_stats::backfill_table_stats(&router, SchemaRegistry::global()).await;
+            });
+        }
 
         let config = self.config.unwrap_or_else(SpectraConfig::from_env);
         install_config(config);

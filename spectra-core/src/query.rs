@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::tier::{Coverage, Freshness};
+
 /// Metric explore request (host server fn boundary).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsQuery {
@@ -57,12 +59,47 @@ pub struct StatCardDto {
 }
 
 /// Metric explore response payload.
+///
+/// Build one with [`crate::points_to_metrics_result`], then attach the tier details from
+/// [`crate::SpectraRouter::metric_freshness`] with [`Self::with_tier_info`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MetricsQueryResult {
     /// Time series to render.
     pub series: Vec<TimeSeriesDto>,
     /// Headline summary cards.
     pub headline: Vec<StatCardDto>,
+    /// How current the answer is; `None` when unknown.
+    #[serde(default)]
+    pub freshness: Option<Freshness>,
+    /// Which part of the asked window the answer covers; `None` when unknown.
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
+}
+
+impl MetricsQueryResult {
+    /// Creates a result with no tier details.
+    #[must_use]
+    pub fn new(series: Vec<TimeSeriesDto>, headline: Vec<StatCardDto>) -> Self {
+        Self {
+            series,
+            headline,
+            freshness: None,
+            coverage: None,
+        }
+    }
+
+    /// Attaches freshness and coverage.
+    #[must_use]
+    pub fn with_tier_info(
+        mut self,
+        freshness: Option<Freshness>,
+        coverage: Option<Coverage>,
+    ) -> Self {
+        self.freshness = freshness;
+        self.coverage = coverage;
+        self
+    }
 }
 
 /// Event explore view selection.
@@ -133,7 +170,7 @@ pub enum GridLogicOperator {
 }
 
 /// Filter operator for a single grid column.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GridFilterOperator {
     /// Exact equality.
@@ -235,7 +272,12 @@ pub struct EventGridRow {
 }
 
 /// Event log query response payload.
+///
+/// Build one with [`crate::rows_to_event_result`], then attach the tier details from
+/// [`crate::SpectraRouter::event_freshness`] and [`crate::SpectraRouter::event_coverage`]
+/// with [`Self::with_tier_info`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EventQueryResult {
     /// Grid rows for the current page.
     pub rows: Vec<EventGridRow>,
@@ -243,6 +285,38 @@ pub struct EventQueryResult {
     pub columns: Vec<GridColumnDto>,
     /// Total matching row count (may exceed `rows.len()`).
     pub row_count: u64,
+    /// How current the answer is; `None` when unknown.
+    #[serde(default)]
+    pub freshness: Option<Freshness>,
+    /// Which part of the asked window the answer covers; `None` when unknown.
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
+}
+
+impl EventQueryResult {
+    /// Creates a result with no tier details.
+    #[must_use]
+    pub fn new(rows: Vec<EventGridRow>, columns: Vec<GridColumnDto>, row_count: u64) -> Self {
+        Self {
+            rows,
+            columns,
+            row_count,
+            freshness: None,
+            coverage: None,
+        }
+    }
+
+    /// Attaches freshness and coverage.
+    #[must_use]
+    pub fn with_tier_info(
+        mut self,
+        freshness: Option<Freshness>,
+        coverage: Option<Coverage>,
+    ) -> Self {
+        self.freshness = freshness;
+        self.coverage = coverage;
+        self
+    }
 }
 
 /// Aggregation measure for chart views.
@@ -312,9 +386,50 @@ pub struct PivotRowDto {
     pub cells: Vec<f64>,
 }
 
-/// Event aggregate query response (shape depends on view).
+/// Event aggregate query response from [`crate::SpectraRouter::query_event_aggregate`].
+///
+/// Storage backends return the chart payload alone ([`AggregateData`]); the router adds how
+/// current it is and which part of the asked window it covers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum EventAggregateResult {
+#[non_exhaustive]
+pub struct EventAggregateResult {
+    /// The chart payload.
+    pub data: AggregateData,
+    /// How current the answer is; `None` when unknown.
+    #[serde(default)]
+    pub freshness: Option<Freshness>,
+    /// Which part of the asked window the answer covers; `None` when unknown.
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
+}
+
+impl EventAggregateResult {
+    /// Wraps a chart payload with no tier details.
+    #[must_use]
+    pub fn new(data: AggregateData) -> Self {
+        Self {
+            data,
+            freshness: None,
+            coverage: None,
+        }
+    }
+
+    /// Attaches freshness and coverage.
+    #[must_use]
+    pub fn with_tier_info(
+        mut self,
+        freshness: Option<Freshness>,
+        coverage: Option<Coverage>,
+    ) -> Self {
+        self.freshness = freshness;
+        self.coverage = coverage;
+        self
+    }
+}
+
+/// Event aggregate chart payload (shape depends on view), as storage backends return it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AggregateData {
     /// Time-series or line-chart payload.
     TimeSeries {
         /// Series to render.
