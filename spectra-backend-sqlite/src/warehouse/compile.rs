@@ -711,12 +711,58 @@ mod tests {
         assert_eq!(&s.params[2..4], &[json!(7), json!(25)]);
     }
 
-    const SNAP_MEASURES: &str = "";
-    const SNAP_INNER: &str = "";
-    const SNAP_WINDOW_FIRST: &str = "";
-    const SNAP_WINDOW_COUNT: &str = "";
-    const SNAP_AS_OF: &str = "";
-    const SNAP_FUNNEL: &str = "";
-    const SNAP_RETENTION: &str = "";
-    const SNAP_SAMPLE: &str = "";
+    const SNAP_MEASURES: &str = r#"SELECT t0."f_region", COUNT(*), (CASE WHEN COUNT(t0."f_amount_cents") = 0 THEN NULL ELSE TOTAL(t0."f_amount_cents") END), AVG(t0."f_amount_cents"), json_group_array(t0."f_amount_cents") FILTER (WHERE t0."f_amount_cents" IS NOT NULL), MAX(t0."f_amount_cents"), COUNT(DISTINCT t0."f_account_id")
+FROM "wh_checkout_event" AS t0
+WHERE t0.day BETWEEN ?1 AND ?2
+  AND t0."f_status" = ?3
+GROUP BY t0."f_region"
+ORDER BY t0."f_region"
+LIMIT ?4"#;
+    const SNAP_INNER: &str = r#"SELECT t0."f_order_id", t1."f_provider"
+FROM "wh_checkout_event" AS t0
+JOIN "wh_payment_event" AS t1 ON t1.day BETWEEN ?1 AND ?2 AND t1."f_order_id" = t0."f_order_id"
+WHERE t0.day BETWEEN ?3 AND ?4
+ORDER BY t0."f_order_id", t1."f_provider", t0.day, t0.seq, t1.ts, t1.day, t1.seq
+LIMIT ?5"#;
+    const SNAP_WINDOW_FIRST: &str = r#"SELECT t0."f_order_id", t1."f_provider"
+FROM "wh_checkout_event" AS t0
+LEFT JOIN "wh_payment_event" AS t1 ON t1.seq = (SELECT w1.seq FROM "wh_payment_event" AS w1 WHERE w1.day BETWEEN ?1 AND ?2 AND w1."f_order_id" = t0."f_order_id" AND w1.ts > t0.ts AND w1.ts <= t0.ts + ?3 ORDER BY w1.ts ASC, w1.day ASC, w1.seq ASC LIMIT 1)
+WHERE t0.day BETWEEN ?4 AND ?5
+ORDER BY t0."f_order_id", t1."f_provider", t0.day, t0.seq
+LIMIT ?6"#;
+    const SNAP_WINDOW_COUNT: &str = r#"SELECT t0."f_order_id", (SELECT COUNT(*) FROM "wh_payment_event" AS w1 WHERE w1.day BETWEEN ?1 AND ?2 AND w1."f_order_id" = t0."f_order_id" AND w1.ts > t0.ts AND w1.ts <= t0.ts + ?3)
+FROM "wh_checkout_event" AS t0
+WHERE t0.day BETWEEN ?4 AND ?5
+ORDER BY t0."f_order_id", t0.day, t0.seq
+LIMIT ?6"#;
+    const SNAP_AS_OF: &str = r#"SELECT t0."f_order_id", t1."f_plan"
+FROM "wh_checkout_event" AS t0
+LEFT JOIN "wh_accounts_export" AS t1 ON t1.seq = (SELECT w1.seq FROM "wh_accounts_export" AS w1 WHERE w1.day <= ?1 AND w1."f_account_id" = t0."f_account_id" AND w1.ts <= t0.ts ORDER BY w1.ts DESC, w1.day DESC, w1.seq DESC LIMIT 1) AND t1.deleted = 0
+WHERE t0.day BETWEEN ?2 AND ?3
+ORDER BY t0."f_order_id", t0.day, t0.seq
+LIMIT ?4"#;
+    const SNAP_FUNNEL: &str = r#"WITH
+e1 AS (SELECT CAST(s1."f_account_id" AS TEXT) AS subject, s1.ts AS ts FROM "wh_signup_event" AS s1 WHERE s1.day BETWEEN ?1 AND ?2 AND s1."f_account_id" IS NOT NULL),
+e2 AS (SELECT CAST(s2."f_account_id" AS TEXT) AS subject, s2.ts AS ts FROM "wh_checkout_event" AS s2 WHERE s2.day BETWEEN ?1 AND ?2 AND s2."f_account_id" IS NOT NULL),
+e3 AS (SELECT CAST(s3."f_account_id" AS TEXT) AS subject, s3.ts AS ts FROM "wh_checkout_event" AS s3 WHERE s3.day BETWEEN ?1 AND ?2 AND s3."f_account_id" IS NOT NULL AND s3."f_status" = ?3),
+p1 AS (SELECT subject, ts AS t0, ts AS t FROM e1),
+p2 AS (SELECT subject, t0, t FROM (SELECT p1.subject, p1.t0, (SELECT MIN(e2.ts) FROM e2 WHERE e2.subject = p1.subject AND e2.ts > p1.t AND e2.ts <= p1.t0 + ?4) AS t FROM p1) WHERE t IS NOT NULL),
+p3 AS (SELECT subject, t0, t FROM (SELECT p2.subject, p2.t0, (SELECT MIN(e3.ts) FROM e3 WHERE e3.subject = p2.subject AND e3.ts > p2.t AND e3.ts <= p2.t0 + ?4) AS t FROM p2) WHERE t IS NOT NULL)
+SELECT (SELECT COUNT(DISTINCT subject) FROM p1), (SELECT COUNT(DISTINCT subject) FROM p2), (SELECT COUNT(DISTINCT subject) FROM p3)"#;
+    const SNAP_RETENTION: &str = r#"WITH RECURSIVE
+e1 AS (SELECT CAST(s1."f_account_id" AS TEXT) AS subject, s1.ts AS ts FROM "wh_signup_event" AS s1 WHERE s1.day BETWEEN ?1 AND ?2 AND s1."f_account_id" IS NOT NULL),
+e2 AS (SELECT CAST(s2."f_account_id" AS TEXT) AS subject, s2.ts AS ts FROM "wh_checkout_event" AS s2 WHERE s2.day BETWEEN ?1 AND ?2 AND s2."f_account_id" IS NOT NULL),
+cb AS (SELECT subject, (first_ts - (((first_ts % 86400000000) + 86400000000) % 86400000000)) AS cohort FROM (SELECT subject, MIN(ts) AS first_ts FROM e1 GROUP BY subject)),
+ks(k) AS (SELECT 0 WHERE ?3 > 0 UNION ALL SELECT k + 1 FROM ks WHERE k + 1 < ?3)
+SELECT cohort, -1, COUNT(*) FROM cb GROUP BY cohort
+UNION ALL
+SELECT cb.cohort, ks.k, COUNT(*) FROM cb CROSS JOIN ks WHERE EXISTS (SELECT 1 FROM e2 WHERE e2.subject = cb.subject AND e2.ts >= (cb.cohort + (ks.k) * 86400000000) AND e2.ts < (cb.cohort + (ks.k + 1) * 86400000000)) GROUP BY cb.cohort, ks.k
+ORDER BY 1, 2"#;
+    const SNAP_SAMPLE: &str = r#"SELECT (t0.ts - (((t0.ts % 86400000000) + 86400000000) % 86400000000)), COUNT(*)
+FROM "wh_checkout_event" AS t0
+WHERE t0.day BETWEEN ?1 AND ?2
+  AND spectra_sample(t0._sample, ?3) < ?4
+GROUP BY (t0.ts - (((t0.ts % 86400000000) + 86400000000) % 86400000000))
+ORDER BY (t0.ts - (((t0.ts % 86400000000) + 86400000000) % 86400000000))
+LIMIT ?5"#;
 }
